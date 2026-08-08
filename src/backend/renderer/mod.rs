@@ -33,7 +33,12 @@ pub mod glow;
 #[cfg(feature = "renderer_pixman")]
 pub mod pixman;
 
-mod color;
+/// Color primitives: [`Color32F`] for solid-color draws plus a re-export of
+/// the renderer-agnostic color types ([`ImageDescription`][`color::ImageDescription`],
+/// [`Primaries`][`color::Primaries`], [`TransferFunction`][`color::TransferFunction`],
+/// [`ColorTransform`][`color::ColorTransform`], etc.) from
+/// [`crate::utils::color`].
+pub mod color;
 pub use color::Color32F;
 
 use crate::backend::allocator::{Format, Fourcc, dmabuf::Dmabuf};
@@ -249,6 +254,52 @@ pub trait Texture: fmt::Debug {
     /// Thus [`ExportMem::copy_texture`], if implemented, will not succeed for this texture.
     /// Note that this does **not** mean every texture with a format is guaranteed to be copyable.
     fn format(&self) -> Option<Fourcc>;
+
+    /// Colorimetric description of this texture's contents.
+    ///
+    /// The default return value is [`ImageDescription::SRGB`], which is the
+    /// appropriate value for the overwhelming majority of existing clients.
+    /// Renderers that carry real image-description metadata (for example the
+    /// [`WaylandSurfaceRenderElement`][`element::surface::WaylandSurfaceRenderElement`]
+    /// that sources from a `wp_color_management_v1` surface) override this.
+    fn image_description(&self) -> color::ImageDescription {
+        color::ImageDescription::SRGB
+    }
+
+    /// YCbCr matrix coefficients of this texture's contents.
+    ///
+    /// Default [`ColorEncoding::Rgb`] (identity matrix) — applicable to all
+    /// RGB pixel formats. YCbCr content should override.
+    fn color_encoding(&self) -> color::ColorEncoding {
+        color::ColorEncoding::Rgb
+    }
+
+    /// Color quantization range of this texture's contents.
+    ///
+    /// Default [`ColorRange::Full`]. Limited-range (studio) content should
+    /// override.
+    fn color_range(&self) -> color::ColorRange {
+        color::ColorRange::Full
+    }
+
+    /// Attach (or update) the image description, YCbCr matrix, and
+    /// quantization range of this texture.
+    ///
+    /// Default is a no-op, appropriate for renderer backends that don't
+    /// track per-texture color metadata. Backends that do (like the GLES
+    /// renderer) override this so callers — typically
+    /// [`WaylandSurfaceRenderElement::draw`][`element::surface::WaylandSurfaceRenderElement`]
+    /// right before handing the texture to `render_texture_from_to` — can
+    /// attach the element's image description without needing unique
+    /// ownership of the texture `Arc`.
+    #[allow(unused_variables)]
+    fn set_color_metadata(
+        &self,
+        image_description: color::ImageDescription,
+        color_encoding: color::ColorEncoding,
+        color_range: color::ColorRange,
+    ) {
+    }
 }
 
 /// A downloaded texture buffer
@@ -360,6 +411,29 @@ pub trait Frame {
     /// Leaking might make the renderer return Errors and force it's recreation.
     /// Leaking may not cause otherwise undefined behavior and program execution will always continue normally.
     fn finish(self) -> Result<sync::SyncPoint, Self::Error>;
+
+    /// Declare the image description this frame is rendering into.
+    ///
+    /// Renderers that perform color conversion (in later HDR phases this
+    /// will be GLES) read this to decide which encoding + primary matrix to
+    /// apply when drawing source textures. The default implementation is a
+    /// no-op, so renderers that do not yet do color conversion silently
+    /// remain sRGB.
+    ///
+    /// Call this before any `draw_*` / `render_texture_*` operation. The
+    /// effect persists until either [`Frame::set_output_image_description`]
+    /// is called again or the frame is finished.
+    #[allow(unused_variables)]
+    fn set_output_image_description(&mut self, description: color::ImageDescription) {}
+
+    /// The image description this frame is currently configured to produce.
+    ///
+    /// Defaults to [`ImageDescription::SRGB`][`color::ImageDescription::SRGB`].
+    /// Renderers that override [`Frame::set_output_image_description`] will
+    /// return the most recently set value here.
+    fn output_image_description(&self) -> color::ImageDescription {
+        color::ImageDescription::SRGB
+    }
 }
 
 /// Helper trait for [`Frame`]s, that allow referencing the underlying renderer

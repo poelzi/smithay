@@ -1,5 +1,15 @@
 use std::ops::Mul;
 
+// Re-export the renderer-agnostic color primitives (primaries, transfer
+// functions, image descriptions, color transforms, YCbCr encoding + range)
+// under the renderer namespace so typical renderer code can `use
+// smithay::backend::renderer::color::*;` and find everything in one place.
+#[allow(unused_imports)]
+pub use crate::utils::color::{
+    ColorEncoding, ColorRange, ColorTransform, IdentityStub, ImageDescription, Luminance, MasteringDisplay,
+    Primaries, TransferFunction,
+};
+
 /// A four-component color representing pre-multiplied RGBA color values
 #[derive(Debug, Copy, Clone, Default, PartialEq)]
 pub struct Color32F([f32; 4]);

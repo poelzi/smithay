@@ -1,5 +1,6 @@
 //! Various utilities functions and types
 
+pub mod color;
 mod geometry;
 pub mod signaling;
 
