@@ -25,7 +25,10 @@ use crate::{
         allocator::format::{get_bpp, get_depth},
         drm::{
             DrmDeviceFd,
-            color::{DrmColorspace, HdrMetadataBlob, HdrOutputMetadata, recommended_max_bpc},
+            color::{
+                DrmColorspace, HdrMetadataBlob, HdrOutputMetadata, plane_color_encoding_name,
+                plane_color_range_name, recommended_max_bpc,
+            },
             device::DrmDeviceInternal,
             device::atomic::{PropMapping, map_props},
             error::Error,
@@ -414,6 +417,7 @@ impl AtomicDrmSurface {
             connectors.insert(conn);
             let req = AtomicRequest::build_request(
                 &prop_mapping,
+                &self.fd,
                 self.crtc,
                 Some(pending.blob),
                 pending.vrr,
@@ -476,6 +480,7 @@ impl AtomicDrmSurface {
         connectors.remove(&conn);
         let req = AtomicRequest::build_request(
             &prop_mapping,
+            &self.fd,
             self.crtc,
             Some(pending.blob),
             pending.vrr,
@@ -536,6 +541,7 @@ impl AtomicDrmSurface {
         };
         let req = AtomicRequest::build_request(
             &prop_mapping,
+            &self.fd,
             self.crtc,
             Some(pending.blob),
             pending.vrr,
@@ -593,6 +599,7 @@ impl AtomicDrmSurface {
         };
         let req = AtomicRequest::build_request(
             &prop_mapping,
+            &self.fd,
             self.crtc,
             Some(new_blob),
             pending.vrr,
@@ -859,6 +866,7 @@ impl AtomicDrmSurface {
         let test = |candidate: ColorState| -> bool {
             let Ok(req) = AtomicRequest::build_request(
                 &prop_mapping,
+                &self.fd,
                 self.crtc,
                 Some(pending.blob),
                 pending.vrr,
@@ -936,16 +944,7 @@ impl AtomicDrmSurface {
 
     /// Resolve an enum property's raw value from its kernel-visible name.
     fn enum_value_by_name(&self, prop: property::Handle, name: &str) -> Option<u64> {
-        let info = self.fd.get_property(prop).ok()?;
-        let property::ValueType::Enum(values) = info.value_type() else {
-            return None;
-        };
-        let (raw_values, entries) = values.values();
-        entries
-            .iter()
-            .zip(raw_values.iter())
-            .find(|(entry, _)| entry.name().to_string_lossy() == name)
-            .map(|(_, raw)| *raw)
+        enum_value_by_name(&*self.fd, prop, name)
     }
 
     pub fn use_vrr(&self, value: bool) -> Result<(), Error> {
@@ -983,6 +982,7 @@ impl AtomicDrmSurface {
 
         let req = AtomicRequest::build_request(
             &prop_mapping,
+            &self.fd,
             self.crtc,
             Some(pending.blob),
             value,
@@ -1054,6 +1054,7 @@ impl AtomicDrmSurface {
 
         let req = AtomicRequest::build_request(
             &prop_mapping,
+            &self.fd,
             self.crtc,
             Some(pending.blob),
             pending.vrr,
@@ -1127,6 +1128,7 @@ impl AtomicDrmSurface {
         let req = {
             let req = AtomicRequest::build_request(
                 &prop_mapping,
+                &self.fd,
                 self.crtc,
                 Some(pending.blob),
                 pending.vrr,
@@ -1215,6 +1217,7 @@ impl AtomicDrmSurface {
         let prop_mapping = self.prop_mapping.read().unwrap();
         let req = AtomicRequest::build_request(
             &prop_mapping,
+            &self.fd,
             self.crtc,
             None,
             self.state.read().unwrap().vrr,
@@ -1269,7 +1272,7 @@ impl AtomicDrmSurface {
         }
 
         let mapping = self.prop_mapping.read().unwrap();
-        let mut req = AtomicRequest::new(&mapping);
+        let mut req = AtomicRequest::new(&mapping, &self.fd);
         req.reset_plane(plane)?;
         let req = req.build()?;
 
@@ -1299,7 +1302,7 @@ impl AtomicDrmSurface {
 
         let _guard = self.span.enter();
         let prop_mapping = self.prop_mapping.read().unwrap();
-        let mut req = AtomicRequest::new(&prop_mapping);
+        let mut req = AtomicRequest::new(&prop_mapping, &self.fd);
         // reset all planes we used
         for plane in self.used_planes.lock().unwrap().iter() {
             req.reset_plane(*plane)?;
@@ -1492,6 +1495,7 @@ mod test {
 #[cfg(debug_assertions)]
 struct AtomicRequest<'a> {
     mapping: &'a PropMapping,
+    fd: &'a DrmDeviceInternal,
     crtc_props: HashMap<crtc::Handle, HashMap<&'static str, property::Value<'a>>>,
     connector_props: HashMap<connector::Handle, HashMap<&'static str, property::Value<'a>>>,
     plane_props: HashMap<plane::Handle, HashMap<&'static str, property::Value<'a>>>,
@@ -1501,6 +1505,7 @@ struct AtomicRequest<'a> {
 #[cfg_attr(not(debug_assertions), derive(Debug))]
 struct AtomicRequest<'a> {
     mapping: &'a PropMapping,
+    fd: &'a DrmDeviceInternal,
     request: AtomicModeReq,
 }
 
@@ -1517,9 +1522,10 @@ impl fmt::Debug for AtomicRequest<'_> {
 
 #[cfg(debug_assertions)]
 impl<'a> AtomicRequest<'a> {
-    fn new(mapping: &'a PropMapping) -> AtomicRequest<'a> {
+    fn new(mapping: &'a PropMapping, fd: &'a DrmDeviceInternal) -> AtomicRequest<'a> {
         AtomicRequest {
             mapping,
+            fd,
             crtc_props: HashMap::new(),
             connector_props: HashMap::new(),
             plane_props: HashMap::new(),
@@ -1640,6 +1646,19 @@ impl<'a> AtomicRequest<'a> {
                     name: "rotation",
                 });
             }
+            // Advisory, same as the release path: skip what the plane lacks.
+            if let Some(name) = plane_color_encoding_name(config.color_encoding)
+                && let Ok(prop) = self.mapping.plane_prop_handle(handle, "COLOR_ENCODING")
+                && let Some(raw) = enum_value_by_name(self.fd, prop, name)
+            {
+                plane_props.insert("COLOR_ENCODING", property::Value::Unknown(raw));
+            }
+            if let Ok(prop) = self.mapping.plane_prop_handle(handle, "COLOR_RANGE")
+                && let Some(raw) =
+                    enum_value_by_name(self.fd, prop, plane_color_range_name(config.color_range))
+            {
+                plane_props.insert("COLOR_RANGE", property::Value::Unknown(raw));
+            }
             if self.mapping.plane_prop_handle(handle, "alpha").is_ok() {
                 plane_props.insert(
                     "alpha",
@@ -1737,9 +1756,10 @@ impl<'a> AtomicRequest<'a> {
 
 #[cfg(not(debug_assertions))]
 impl<'a> AtomicRequest<'a> {
-    fn new(mapping: &'a PropMapping) -> AtomicRequest<'a> {
+    fn new(mapping: &'a PropMapping, fd: &'a DrmDeviceInternal) -> AtomicRequest<'a> {
         AtomicRequest {
             mapping,
+            fd,
             request: AtomicModeReq::new(),
         }
     }
@@ -1931,6 +1951,20 @@ impl<'a> AtomicRequest<'a> {
                     name: "alpha",
                 });
             }
+            // Advisory: a plane without these just does not do per-plane conversion, so a
+            // missing property is skipped rather than failing the commit.
+            if let Some(name) = plane_color_encoding_name(config.color_encoding)
+                && let Ok(prop) = self.mapping.plane_prop_handle(handle, "COLOR_ENCODING")
+                && let Some(raw) = enum_value_by_name(self.fd, prop, name)
+            {
+                self.request.add_property(handle, prop, property::Value::Unknown(raw));
+            }
+            if let Ok(prop) = self.mapping.plane_prop_handle(handle, "COLOR_RANGE")
+                && let Some(raw) =
+                    enum_value_by_name(self.fd, prop, plane_color_range_name(config.color_range))
+            {
+                self.request.add_property(handle, prop, property::Value::Unknown(raw));
+            }
             if let Ok(prop) = self.mapping.plane_prop_handle(handle, "FB_DAMAGE_CLIPS") {
                 if let Some(damage) = config.damage_clips.as_ref() {
                     self.request.add_property(handle, prop, *damage);
@@ -2047,6 +2081,7 @@ impl<'a> AtomicRequest<'a> {
 impl<'a> AtomicRequest<'a> {
     fn build_request(
         mapping: &'a PropMapping,
+        fd: &'a DrmDeviceInternal,
         crtc: crtc::Handle,
         blob: Option<property::Value<'static>>,
         vrr: bool,
@@ -2055,7 +2090,7 @@ impl<'a> AtomicRequest<'a> {
         removed_connectors: impl IntoIterator<Item = &'a connector::Handle>,
         planes: impl IntoIterator<Item = &'a PlaneState<'a>>,
     ) -> Result<AtomicRequest<'a>, Error> {
-        let mut req = AtomicRequest::new(mapping);
+        let mut req = AtomicRequest::new(mapping, fd);
 
         // requests consist out of a set of properties and their new values
         // for different drm objects (crtc, plane, connector, ...).
@@ -2087,4 +2122,18 @@ impl<'a> AtomicRequest<'a> {
 
         Ok(req)
     }
+}
+
+/// Resolve an enum property's raw value from its kernel-visible name.
+fn enum_value_by_name<A: ControlDevice>(fd: &A, prop: property::Handle, name: &str) -> Option<u64> {
+    let info = fd.get_property(prop).ok()?;
+    let property::ValueType::Enum(values) = info.value_type() else {
+        return None;
+    };
+    let (raw_values, entries) = values.values();
+    entries
+        .iter()
+        .zip(raw_values.iter())
+        .find(|(entry, _)| entry.name().to_string_lossy() == name)
+        .map(|(_, raw)| *raw)
 }

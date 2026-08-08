@@ -474,6 +474,10 @@ impl PlaneProperties {
             && self.transform == other.transform
             && self.alpha == other.alpha
             && self.format == other.format
+            // Without these a buffer that only changes its YCbCr encoding would reuse the
+            // previous plane state and never re-test the commit.
+            && self.color_encoding == other.color_encoding
+            && self.color_range == other.color_range
     }
 }
 
@@ -3618,8 +3622,10 @@ where
             alpha,
             transform,
             format: fb.format(),
-            color_encoding: Default::default(),
-            color_range: Default::default(),
+            // Direct scanout hands the client's buffer to the plane untouched, so the
+            // plane has to do the YCbCr conversion the shader would otherwise have done.
+            color_encoding: element.color_encoding(),
+            color_range: element.color_range(),
         };
         let buffer: DrmScanoutBuffer<
             <A as Allocator>::Buffer,
