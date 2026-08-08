@@ -89,6 +89,20 @@ enum CleanupResource {
 }
 unsafe impl Send for CleanupResource {}
 
+fn gl_mat3_from_row_major(matrix: [[f32; 3]; 3]) -> [f32; 9] {
+    [
+        matrix[0][0],
+        matrix[1][0],
+        matrix[2][0],
+        matrix[0][1],
+        matrix[1][1],
+        matrix[2][1],
+        matrix[0][2],
+        matrix[1][2],
+        matrix[2][2],
+    ]
+}
+
 #[derive(Debug)]
 struct GlesBufferInner {
     dmabuf: WeakDmabuf,
@@ -426,6 +440,14 @@ pub struct GlesFrame<'frame, 'buffer> {
     size: Size<i32, Physical>,
     tex_program_override: Option<(GlesTexProgram, Vec<Uniform<'static>>)>,
     finished: AtomicBool,
+
+    /// Image description this frame is rendering into.
+    ///
+    /// Phase 4 stores this value so renderer-aware compositing code can read
+    /// it back; Phase 4b will consume it inside `render_texture_from_to` to
+    /// pick the right shader variant. Until then the shader pipeline treats
+    /// every output as sRGB.
+    output_image_description: crate::utils::color::ImageDescription,
 
     span: EnteredSpan,
 
@@ -931,6 +953,7 @@ impl ImportMemWl for GlesRenderer {
                             size: (width, height).into(),
                             egl_images: None,
                             destruction_callback_sender: self.gles_cleanup().sender.clone(),
+                            color: std::sync::RwLock::new(Default::default()),
                         });
                         if let Some(cache) = surface_lock.as_mut() {
                             cache.insert(id, new.clone());
@@ -1101,6 +1124,7 @@ impl ImportMem for GlesRenderer {
                 size,
                 egl_images: None,
                 destruction_callback_sender: self.gles_cleanup().sender.clone(),
+                color: std::sync::RwLock::new(Default::default()),
             }
         }));
 
@@ -1246,6 +1270,7 @@ impl ImportEgl for GlesRenderer {
             size: egl.size,
             egl_images: Some(egl.into_images()),
             destruction_callback_sender: self.gles_cleanup().sender.clone(),
+            color: std::sync::RwLock::new(Default::default()),
         }));
 
         Ok(texture)
@@ -1296,6 +1321,7 @@ impl ImportDma for GlesRenderer {
                 size: buffer.size(),
                 egl_images: Some(vec![image]),
                 destruction_callback_sender: self.gles_cleanup().sender.clone(),
+                color: std::sync::RwLock::new(Default::default()),
             }));
             self.dmabuf_cache.insert(buffer.weak(), texture.clone());
             Ok(texture)
@@ -2300,6 +2326,7 @@ impl Renderer for GlesRenderer {
             size: output_size,
             tex_program_override: None,
             finished: AtomicBool::new(false),
+            output_image_description: crate::utils::color::ImageDescription::SRGB,
 
             span,
 
@@ -2509,6 +2536,14 @@ impl Frame for GlesFrame<'_, '_> {
 
     fn output_size(&self) -> Size<i32, Physical> {
         self.size
+    }
+
+    fn set_output_image_description(&mut self, description: crate::utils::color::ImageDescription) {
+        self.output_image_description = description;
+    }
+
+    fn output_image_description(&self) -> crate::utils::color::ImageDescription {
+        self.output_image_description
     }
 
     #[profiling::function]
@@ -2939,7 +2974,31 @@ impl GlesFrame<'_, '_> {
             .map(|p| (p, additional_uniforms))
             .or_else(|| self.tex_program_override.as_ref().map(|(p, a)| (p, &**a)))
             .unwrap_or((&self.renderer.tex_program, &[]));
-        let program_variant = tex_program.variant_for_format(
+
+        // Phase 4b: compute the color conversion key for this (texture, frame)
+        // pair and pick the matching shader variant set. Identity keys are a
+        // cheap `Arc::clone` of the eager variants; non-identity keys
+        // lazy-compile on first use and cache thereafter.
+        let texture_color = *tex.0.color.read().unwrap();
+        let color_key = crate::backend::renderer::gles::shaders::color::ColorVariantKey::derive(
+            &texture_color.image_description,
+            &self.output_image_description,
+            texture_color.color_encoding,
+            texture_color.color_range,
+        );
+        let luminance_scale =
+            crate::backend::renderer::gles::shaders::color::ColorVariantKey::luminance_scale(
+                &texture_color.image_description,
+                &self.output_image_description,
+            );
+        let primary_matrix = crate::backend::renderer::gles::shaders::color::primary_matrix(
+            &texture_color.image_description.primaries,
+            &self.output_image_description.primaries,
+        );
+        let primary_matrix_uniform = gl_mat3_from_row_major(primary_matrix);
+        let variants = unsafe { tex_program.variants_for_color(&self.renderer.gl, color_key)? };
+        let program_variant = crate::backend::renderer::gles::shaders::variant_for_format_in(
+            &variants,
             if !tex.0.is_external { tex.0.format } else { None },
             tex.0.has_alpha,
         );
@@ -2987,6 +3046,25 @@ impl GlesFrame<'_, '_> {
                 tex_matrix.as_ref().as_ptr(),
             );
             gl.Uniform1f(program.uniform_alpha, alpha);
+
+            // Phase 4b: upload the luminance-scale uniform for color-convert
+            // variants. Identity variants don't include the uniform in the
+            // shader source so its location will be -1 and GL silently
+            // ignores the Uniform1f call — no branch needed.
+            let luminance_scale_loc = gl.GetUniformLocation(
+                program.program,
+                c"color_luminance_scale".as_ptr() as *const ffi::types::GLchar,
+            );
+            if luminance_scale_loc != -1 {
+                gl.Uniform1f(luminance_scale_loc, luminance_scale);
+            }
+            let primary_matrix_loc = gl.GetUniformLocation(
+                program.program,
+                c"color_primary_matrix".as_ptr() as *const ffi::types::GLchar,
+            );
+            if primary_matrix_loc != -1 {
+                gl.UniformMatrix3fv(primary_matrix_loc, 1, ffi::FALSE, primary_matrix_uniform.as_ptr());
+            }
 
             if !self.renderer.debug_flags.is_empty() {
                 let tint = if self.renderer.debug_flags.contains(DebugFlags::TINT) {

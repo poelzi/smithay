@@ -20,8 +20,71 @@ varying vec2 v_coords;
 uniform float tint;
 #endif
 
+#if defined(COLOR_CONVERT)
+uniform float color_luminance_scale;
+//_COLOR_HELPERS_
+#endif
+
 void main() {
     vec4 color = texture2D(tex, v_coords);
+
+#if defined(COLOR_CONVERT)
+    // YCbCr -> RGB (optional). The `color_range_expand_*` helpers handle both
+    // limited and full quantization range.
+    #if defined(YCBCR_BT601) || defined(YCBCR_BT709) || defined(YCBCR_BT2020)
+        #if defined(RANGE_LIMITED)
+            vec3 yuv_expanded = color_range_expand_limited(color.rgb);
+        #else
+            vec3 yuv_expanded = color_range_expand_full(color.rgb);
+        #endif
+        #if defined(YCBCR_BT601)
+            color.rgb = COLOR_YCBCR_BT601 * yuv_expanded;
+        #elif defined(YCBCR_BT709)
+            color.rgb = COLOR_YCBCR_BT709 * yuv_expanded;
+        #else
+            color.rgb = COLOR_YCBCR_BT2020 * yuv_expanded;
+        #endif
+    #endif
+
+    // EOTF: signal -> linear light.
+    #if defined(SRC_TF_SRGB)
+        color.rgb = color_eotf_srgb(color.rgb);
+    #elif defined(SRC_TF_BT1886)
+        color.rgb = color_eotf_bt1886(color.rgb);
+    #elif defined(SRC_TF_GAMMA22)
+        color.rgb = color_eotf_gamma22(color.rgb);
+    #elif defined(SRC_TF_GAMMA28)
+        color.rgb = color_eotf_gamma28(color.rgb);
+    #elif defined(SRC_TF_PQ)
+        color.rgb = color_eotf_pq(color.rgb);
+    #elif defined(SRC_TF_HLG)
+        color.rgb = color_eotf_hlg(color.rgb);
+    #endif
+    // SRC_TF_LINEAR (or unset) is a no-op: values are already linear.
+
+    // Primary-space conversion (linear light).
+    #if defined(PRIMARY_MATRIX)
+        color.rgb = color_primary_matrix * color.rgb;
+    #endif
+
+    // Luminance scale between source and destination reference white.
+    color.rgb *= color_luminance_scale;
+
+    // OETF: linear light -> signal.
+    #if defined(DST_TF_SRGB)
+        color.rgb = color_oetf_srgb(color.rgb);
+    #elif defined(DST_TF_BT1886)
+        color.rgb = color_oetf_bt1886(color.rgb);
+    #elif defined(DST_TF_GAMMA22)
+        color.rgb = color_oetf_gamma22(color.rgb);
+    #elif defined(DST_TF_GAMMA28)
+        color.rgb = color_oetf_gamma28(color.rgb);
+    #elif defined(DST_TF_PQ)
+        color.rgb = color_oetf_pq(color.rgb);
+    #elif defined(DST_TF_HLG)
+        color.rgb = color_oetf_hlg(color.rgb);
+    #endif
+#endif  // COLOR_CONVERT
 
 #if defined(NO_ALPHA)
     color = vec4(color.rgb, 1.0) * alpha;

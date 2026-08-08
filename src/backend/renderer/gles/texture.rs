@@ -3,6 +3,8 @@ use ffi::Gles2;
 use super::*;
 use std::sync::Arc;
 
+use crate::utils::color as rc;
+
 /// A handle to a GLES texture
 ///
 /// The texture can be used with the same [`GlesRenderer`] it was created with, or one using a
@@ -37,7 +39,29 @@ impl GlesTexture {
             size,
             egl_images: None,
             destruction_callback_sender: renderer.gles_cleanup().sender.clone(),
+            color: RwLock::new(ColorMetadata::default()),
         }))
+    }
+
+    /// Attach (or update) the image description, YCbCr coefficients, and
+    /// quantization range of this texture.
+    ///
+    /// Interior-mutable on the shared `Arc`, so this is safe to call even
+    /// when the texture is held by the renderer's dmabuf cache — typically
+    /// a `WaylandSurfaceRenderElement::draw` hook right before the frame
+    /// invokes `render_texture_from_to`. The renderer's color-variant
+    /// dispatch reads these fields through the [`crate::backend::renderer::Texture`]
+    /// trait so a per-commit update immediately picks the right shader.
+    pub fn set_color_metadata(
+        &self,
+        image_description: rc::ImageDescription,
+        color_encoding: rc::ColorEncoding,
+        color_range: rc::ColorRange,
+    ) {
+        let mut guard = self.0.color.write().unwrap();
+        guard.image_description = image_description;
+        guard.color_encoding = color_encoding;
+        guard.color_range = color_range;
     }
 
     /// OpenGL texture id of this texture
@@ -120,6 +144,29 @@ impl TextureSync {
     }
 }
 
+/// Interior-mutable color metadata attached to a [`GlesTexture`].
+///
+/// Read on every draw by the `Texture` trait impl + the Phase 4b
+/// `ColorVariantKey` derivation; written either at import time or before
+/// each `render_texture_from_to` invocation via
+/// [`GlesTexture::set_color_metadata`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ColorMetadata {
+    pub(super) image_description: rc::ImageDescription,
+    pub(super) color_encoding: rc::ColorEncoding,
+    pub(super) color_range: rc::ColorRange,
+}
+
+impl Default for ColorMetadata {
+    fn default() -> Self {
+        Self {
+            image_description: rc::ImageDescription::SRGB,
+            color_encoding: rc::ColorEncoding::Rgb,
+            color_range: rc::ColorRange::Full,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct GlesTextureInternal {
     pub(super) texture: ffi::types::GLuint,
@@ -131,6 +178,10 @@ pub(super) struct GlesTextureInternal {
     pub(super) size: Size<i32, BufferCoord>,
     pub(super) egl_images: Option<Vec<EGLImage>>,
     pub(super) destruction_callback_sender: Sender<CleanupResource>,
+    // Phase 4 color metadata. Wrapped in an RwLock so
+    // `WaylandSurfaceRenderElement::draw` can update it per frame without
+    // needing unique ownership of the `Arc`.
+    pub(super) color: RwLock<ColorMetadata>,
 }
 unsafe impl Send for GlesTextureInternal {}
 unsafe impl Sync for GlesTextureInternal {}
@@ -178,6 +229,26 @@ impl Texture for GlesTexture {
         } else {
             fmt.and_then(get_opaque)
         }
+    }
+    fn image_description(&self) -> rc::ImageDescription {
+        self.0.color.read().unwrap().image_description
+    }
+    fn color_encoding(&self) -> rc::ColorEncoding {
+        self.0.color.read().unwrap().color_encoding
+    }
+    fn color_range(&self) -> rc::ColorRange {
+        self.0.color.read().unwrap().color_range
+    }
+    fn set_color_metadata(
+        &self,
+        image_description: rc::ImageDescription,
+        color_encoding: rc::ColorEncoding,
+        color_range: rc::ColorRange,
+    ) {
+        // Delegate to the inherent method. Exposed through the `Texture`
+        // trait so generic element code (`WaylandSurfaceRenderElement`) can
+        // propagate color metadata without a GLES-specific import.
+        GlesTexture::set_color_metadata(self, image_description, color_encoding, color_range)
     }
 }
 

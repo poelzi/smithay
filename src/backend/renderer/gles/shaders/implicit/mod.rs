@@ -1,5 +1,9 @@
 /// OpenGL Shaders
 use crate::backend::renderer::gles::*;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use super::color::ColorVariantKey;
 
 pub(in super::super) const VERTEX_SHADER: &str = include_str!("./texture.vert");
 pub(in super::super) const FRAGMENT_SHADER: &str = include_str!("./texture.frag");
@@ -37,40 +41,113 @@ pub struct GlesTexProgram(pub(in super::super) Arc<GlesTexProgramInner>);
 
 #[derive(Debug)]
 pub(in super::super) struct GlesTexProgramInner {
-    pub(in super::super) variants: [GlesTexProgramVariant; 3],
+    /// Identity (no color conversion) variants, compiled eagerly at program
+    /// creation time. Shared via `Arc` so the non-identity path can be a
+    /// uniform `Arc<[...; 3]>` return type.
+    pub(in super::super) variants: Arc<[GlesTexProgramVariant; 3]>,
     pub(super) destruction_callback_sender: Sender<CleanupResource>,
+
+    // Phase 4b: lazy per-color-variant cache. When `render_texture_from_to`
+    // requires a non-identity conversion, a new set of three variants is
+    // compiled on demand (one per base_defines tuple: default / NO_ALPHA /
+    // EXTERNAL) and cached here, keyed on the color parameters.
+    pub(super) color_variants: Mutex<HashMap<ColorVariantKey, Arc<[GlesTexProgramVariant; 3]>>>,
+    /// The shader source string; needed for lazy compile of color variants.
+    pub(super) src: String,
+    /// The additional uniforms requested at program creation; re-applied to
+    /// every lazily compiled color variant.
+    pub(super) additional_uniforms: Vec<UniformName<'static>>,
 }
 
 impl GlesTexProgram {
-    pub(in super::super) fn variant_for_format(
+    /// Retrieve (or lazily compile) the set of three base variants for a
+    /// given color conversion key.
+    ///
+    /// Returns an `Arc` to the variants array, so the caller can drop the
+    /// internal cache mutex immediately and hold a stable reference through
+    /// the draw call. For an identity key this is a cheap `Arc::clone` of
+    /// the eager variants.
+    ///
+    /// # Safety
+    ///
+    /// If compilation is required, `gl` must refer to the same GL context
+    /// the program was originally compiled on.
+    pub(in super::super) unsafe fn variants_for_color(
         &self,
-        format: Option<ffi::types::GLenum>,
-        has_alpha: bool,
-    ) -> &GlesTexProgramVariant {
-        match format {
-            Some(ffi::BGRA_EXT) | Some(ffi::RGBA) | Some(ffi::RGBA8) | Some(ffi::RGB10_A2)
-            | Some(ffi::RGBA16F) => {
-                if has_alpha {
-                    &self.0.variants[0]
-                } else {
-                    &self.0.variants[1]
-                }
-            }
-            None => &self.0.variants[2],
-            _ => panic!("Unknown texture type"),
+        gl: &ffi::Gles2,
+        key: super::color::ColorVariantKey,
+    ) -> Result<Arc<[GlesTexProgramVariant; 3]>, GlesError> {
+        if key.is_identity() {
+            return Ok(self.0.variants.clone());
         }
+        let mut cache = self.0.color_variants.lock().unwrap();
+        if let Some(v) = cache.get(&key) {
+            return Ok(v.clone());
+        }
+        let variants =
+            unsafe { super::compile_color_variants(gl, &self.0.src, &self.0.additional_uniforms, key)? };
+        let arc = Arc::new(variants);
+        cache.insert(key, arc.clone());
+        Ok(arc)
+    }
+
+    /// Number of lazily compiled color variants currently cached.
+    ///
+    /// Exposed for tests and introspection; not called on the hot path.
+    pub fn color_variant_count(&self) -> usize {
+        self.0.color_variants.lock().map(|c| c.len()).unwrap_or(0)
+    }
+}
+
+/// Pick the right variant out of a set of three (default / NO_ALPHA / EXTERNAL)
+/// given a texture format + alpha presence.
+pub(in super::super) fn variant_for_format_in(
+    variants: &[GlesTexProgramVariant; 3],
+    format: Option<ffi::types::GLenum>,
+    has_alpha: bool,
+) -> &GlesTexProgramVariant {
+    match format {
+        Some(ffi::BGRA_EXT) | Some(ffi::RGBA) | Some(ffi::RGBA8) | Some(ffi::RGB10_A2)
+        | Some(ffi::RGBA16F) => {
+            if has_alpha {
+                &variants[0]
+            } else {
+                &variants[1]
+            }
+        }
+        None => &variants[2],
+        _ => panic!("Unknown texture type"),
     }
 }
 
 impl Drop for GlesTexProgramInner {
     fn drop(&mut self) {
-        for variant in &self.variants {
-            let _ = self
-                .destruction_callback_sender
-                .send(CleanupResource::Program(variant.normal.program));
-            let _ = self
-                .destruction_callback_sender
-                .send(CleanupResource::Program(variant.debug.program));
+        // Only send cleanup if we hold the last reference. Otherwise other
+        // clones of `GlesTexProgram` share the same Arc and will handle
+        // cleanup when they're dropped.
+        if let Some(variants) = Arc::get_mut(&mut self.variants) {
+            for variant in variants.iter() {
+                let _ = self
+                    .destruction_callback_sender
+                    .send(CleanupResource::Program(variant.normal.program));
+                let _ = self
+                    .destruction_callback_sender
+                    .send(CleanupResource::Program(variant.debug.program));
+            }
+        }
+        if let Ok(mut cache) = self.color_variants.lock() {
+            for (_, mut variants_arc) in cache.drain() {
+                if let Some(variants) = Arc::get_mut(&mut variants_arc) {
+                    for variant in variants.iter() {
+                        let _ = self
+                            .destruction_callback_sender
+                            .send(CleanupResource::Program(variant.normal.program));
+                        let _ = self
+                            .destruction_callback_sender
+                            .send(CleanupResource::Program(variant.debug.program));
+                    }
+                }
+            }
         }
     }
 }

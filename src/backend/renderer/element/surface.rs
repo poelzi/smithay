@@ -81,9 +81,13 @@ use crate::{
     },
     wayland::{
         alpha_modifier::AlphaModifierSurfaceCachedState,
+        color_management::ColorManagementSurfaceCachedState,
+        color_representation::ColorRepresentationSurfaceCachedState,
         compositor::{self, SurfaceData, TraversalAction},
     },
 };
+
+use crate::utils::color as rc;
 
 use super::{CommitCounter, Element, Id, Kind, RenderElement, UnderlyingStorage};
 
@@ -241,6 +245,12 @@ pub struct WaylandSurfaceRenderElement<R: Renderer> {
     damage: DamageSnapshot<i32, BufferCoords>,
     opaque_regions: OpaqueRegions<i32, Logical>,
     texture: WaylandSurfaceTexture<R>,
+
+    // Color metadata, snapshotted at the time the element is constructed from
+    // the surface's cached state so per-frame lookups aren't needed.
+    image_description: rc::ImageDescription,
+    color_encoding: rc::ColorEncoding,
+    color_range: rc::ColorRange,
 }
 
 impl<R: Renderer> fmt::Debug for WaylandSurfaceRenderElement<R> {
@@ -272,6 +282,31 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
         let mut alpha_modifier_state = states.cached_state.get::<AlphaModifierSurfaceCachedState>();
         let alpha_multiplier = alpha_modifier_state.current().multiplier_f32().unwrap_or(1.0);
 
+        // Snapshot the color-management and color-representation cached
+        // state. We prefer the renderer-facing `ImageDescription` for
+        // parametric descriptions; ICC / Windows-scRGB descriptions aren't
+        // usable by renderers yet (Phase 4+), so we fall back to sRGB.
+        let image_description = {
+            let mut cm = states.cached_state.get::<ColorManagementSurfaceCachedState>();
+            cm.current()
+                .image_description()
+                .and_then(|desc| desc.to_render_description())
+                .unwrap_or(rc::ImageDescription::SRGB)
+        };
+        let (color_encoding, color_range) = {
+            let mut cr = states.cached_state.get::<ColorRepresentationSurfaceCachedState>();
+            let current = cr.current();
+            let encoding = current
+                .coefficients_and_range()
+                .map(|(c, _)| color_encoding_from_protocol(c))
+                .unwrap_or(rc::ColorEncoding::Rgb);
+            let range = current
+                .coefficients_and_range()
+                .map(|(_, r)| color_range_from_protocol(r))
+                .unwrap_or(rc::ColorRange::Full);
+            (encoding, range)
+        };
+
         let Some(data_ref) = states.data_map.get::<RendererSurfaceStateUserData>() else {
             return Ok(None);
         };
@@ -282,9 +317,13 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
             alpha * alpha_multiplier,
             kind,
             &data_ref.lock().unwrap(),
+            image_description,
+            color_encoding,
+            color_range,
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_state(
         renderer: &mut R,
         id: Id,
@@ -292,6 +331,9 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
         alpha: f32,
         kind: Kind,
         data: &RendererSurfaceState,
+        image_description: rc::ImageDescription,
+        color_encoding: rc::ColorEncoding,
+        color_range: rc::ColorRange,
     ) -> Option<Self>
     where
         R::TextureId: Clone + 'static,
@@ -320,7 +362,25 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
                 .map(OpaqueRegions::from_slice)
                 .unwrap_or_default(),
             texture,
+            image_description,
+            color_encoding,
+            color_range,
         })
+    }
+
+    /// Get the colorimetric description of this surface's contents.
+    pub fn image_description(&self) -> rc::ImageDescription {
+        self.image_description
+    }
+
+    /// Get the YCbCr matrix coefficients of this surface's contents.
+    pub fn color_encoding(&self) -> rc::ColorEncoding {
+        self.color_encoding
+    }
+
+    /// Get the color quantization range of this surface's contents.
+    pub fn color_range(&self) -> rc::ColorRange {
+        self.color_range
     }
 
     fn size(&self, scale: impl Into<Scale<f64>>) -> Size<i32, Physical> {
@@ -435,6 +495,45 @@ impl<R: Renderer + ImportAll> Element for WaylandSurfaceRenderElement<R> {
     fn kind(&self) -> Kind {
         self.kind
     }
+
+    fn image_description(&self) -> rc::ImageDescription {
+        self.image_description
+    }
+
+    fn color_encoding(&self) -> rc::ColorEncoding {
+        self.color_encoding
+    }
+
+    fn color_range(&self) -> rc::ColorRange {
+        self.color_range
+    }
+}
+
+fn color_encoding_from_protocol(
+    coefficients: wayland_protocols::wp::color_representation::v1::server::wp_color_representation_surface_v1::Coefficients,
+) -> rc::ColorEncoding {
+    use wayland_protocols::wp::color_representation::v1::server::wp_color_representation_surface_v1::Coefficients;
+    match coefficients {
+        Coefficients::Identity => rc::ColorEncoding::Rgb,
+        Coefficients::Bt709 => rc::ColorEncoding::Bt709,
+        Coefficients::Bt601 | Coefficients::Fcc | Coefficients::Smpte240 => rc::ColorEncoding::Bt601,
+        Coefficients::Bt2020 | Coefficients::Bt2020Cl | Coefficients::Ictcp => rc::ColorEncoding::Bt2020,
+        // Future values (or `_Unknown(…)` from `WEnum`) are mapped conservatively
+        // to RGB. Phase 4+ renderers can extend this as new coefficient sets
+        // acquire shader paths.
+        _ => rc::ColorEncoding::Rgb,
+    }
+}
+
+fn color_range_from_protocol(
+    range: wayland_protocols::wp::color_representation::v1::server::wp_color_representation_surface_v1::Range,
+) -> rc::ColorRange {
+    use wayland_protocols::wp::color_representation::v1::server::wp_color_representation_surface_v1::Range;
+    match range {
+        Range::Full => rc::ColorRange::Full,
+        Range::Limited => rc::ColorRange::Limited,
+        _ => rc::ColorRange::Full,
+    }
 }
 
 impl<R> RenderElement<R> for WaylandSurfaceRenderElement<R>
@@ -459,15 +558,22 @@ where
         _cache: Option<&UserDataMap>,
     ) -> Result<(), R::Error> {
         match self.texture {
-            WaylandSurfaceTexture::Texture(ref texture) => frame.render_texture_from_to(
-                texture,
-                src,
-                dst,
-                damage,
-                opaque_regions,
-                self.buffer_transform,
-                self.alpha,
-            ),
+            WaylandSurfaceTexture::Texture(ref texture) => {
+                // Propagate the element's snapshotted color metadata to the
+                // texture so color-aware renderers (GLES Phase 4b) derive the
+                // right shader variant. Renderers that don't track color
+                // metadata receive the no-op default from the `Texture` trait.
+                texture.set_color_metadata(self.image_description, self.color_encoding, self.color_range);
+                frame.render_texture_from_to(
+                    texture,
+                    src,
+                    dst,
+                    damage,
+                    opaque_regions,
+                    self.buffer_transform,
+                    self.alpha,
+                )
+            }
             WaylandSurfaceTexture::SolidColor(color) => frame.draw_solid(dst, damage, color * self.alpha),
         }
     }

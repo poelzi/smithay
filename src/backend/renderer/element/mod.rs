@@ -566,6 +566,33 @@ pub trait Element {
     fn is_framebuffer_effect(&self) -> bool {
         false
     }
+
+    /// Colorimetric description of this element's contents.
+    ///
+    /// Defaults to
+    /// [`ImageDescription::SRGB`][`crate::utils::color::ImageDescription::SRGB`].
+    /// Elements that source from wayland surfaces carrying a
+    /// `wp_color_management_v1` image description override this to forward
+    /// the real colorimetry to the renderer and DRM compositor.
+    fn image_description(&self) -> crate::utils::color::ImageDescription {
+        crate::utils::color::ImageDescription::SRGB
+    }
+
+    /// YCbCr matrix coefficients of this element's contents.
+    ///
+    /// Defaults to [`ColorEncoding::Rgb`][`crate::utils::color::ColorEncoding::Rgb`]
+    /// (identity matrix). Elements sourcing YCbCr buffers, either directly
+    /// or via `wp_color_representation_v1`, should override.
+    fn color_encoding(&self) -> crate::utils::color::ColorEncoding {
+        crate::utils::color::ColorEncoding::Rgb
+    }
+
+    /// Color quantization range of this element's contents.
+    ///
+    /// Defaults to [`ColorRange::Full`][`crate::utils::color::ColorRange::Full`].
+    fn color_range(&self) -> crate::utils::color::ColorRange {
+        crate::utils::color::ColorRange::Full
+    }
 }
 
 /// A single render element
