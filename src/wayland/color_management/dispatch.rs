@@ -1,0 +1,1001 @@
+use std::sync::Mutex;
+
+use tracing::{error, warn};
+use wayland_protocols::wp::color_management::v1::server::{
+    wp_color_management_output_v1::{self, WpColorManagementOutputV1},
+    wp_color_management_surface_feedback_v1::{self, WpColorManagementSurfaceFeedbackV1},
+    wp_color_management_surface_v1::{self, WpColorManagementSurfaceV1},
+    wp_color_manager_v1::{self, Feature, Primaries, TransferFunction, WpColorManagerV1},
+    wp_image_description_creator_icc_v1::{self, WpImageDescriptionCreatorIccV1},
+    wp_image_description_creator_params_v1::{self, WpImageDescriptionCreatorParamsV1},
+    wp_image_description_info_v1::{self, WpImageDescriptionInfoV1},
+    wp_image_description_v1::{self, WpImageDescriptionV1},
+};
+use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, New, Resource, WEnum, backend::ClientId};
+
+use crate::{
+    output::Output,
+    wayland::{Dispatch2, GlobalData, GlobalDispatch2, compositor},
+};
+
+use super::{
+    ChromaticityCoords, ColorManagementHandler, ColorManagementOutputData, ColorManagementOutputUserData,
+    ColorManagementState, ColorManagementSurfaceCachedState, ColorManagementSurfaceData,
+    ColorManagementSurfaceFeedbackUserData, ColorManagementSurfaceUserData, DescriptionError,
+    ImageDescription, ImageDescriptionContents, ImageDescriptionIccBuilder,
+    ImageDescriptionParametricBuilder, ImageDescriptionUserData, PrimariesSelection,
+    TransferFunctionSelection,
+};
+
+// ---------------------------------------------------------------------------
+// wp_color_manager_v1 global bind + dispatch
+// ---------------------------------------------------------------------------
+
+impl<D> GlobalDispatch2<WpColorManagerV1, D> for GlobalData
+where
+    D: Dispatch<WpColorManagerV1, GlobalData> + ColorManagementHandler + 'static,
+{
+    fn bind(
+        &self,
+        state: &mut D,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<WpColorManagerV1>,
+        data_init: &mut DataInit<'_, D>,
+    ) {
+        let manager = data_init.init(resource, GlobalData);
+        let inner = state.color_management_state().inner.lock().unwrap();
+        for intent in &inner.supported_rendering_intents {
+            manager.supported_intent(*intent);
+        }
+        for feature in &inner.supported_features {
+            manager.supported_feature(*feature);
+        }
+        for tf in &inner.supported_tf_named {
+            manager.supported_tf_named(*tf);
+        }
+        for primaries in &inner.supported_primaries_named {
+            manager.supported_primaries_named(*primaries);
+        }
+        manager.done();
+    }
+}
+
+impl<D> Dispatch2<WpColorManagerV1, D> for GlobalData
+where
+    D: Dispatch<WpColorManagementOutputV1, ColorManagementOutputUserData>
+        + Dispatch<WpColorManagementSurfaceV1, ColorManagementSurfaceUserData>
+        + Dispatch<WpColorManagementSurfaceFeedbackV1, ColorManagementSurfaceFeedbackUserData>
+        + Dispatch<WpImageDescriptionCreatorIccV1, Mutex<Option<ImageDescriptionIccBuilder>>>
+        + Dispatch<WpImageDescriptionCreatorParamsV1, Mutex<Option<ImageDescriptionParametricBuilder>>>
+        + ColorManagementHandler
+        + 'static,
+{
+    fn request(
+        &self,
+        state: &mut D,
+        _client: &Client,
+        manager: &WpColorManagerV1,
+        request: wp_color_manager_v1::Request,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, D>,
+    ) {
+        match request {
+            wp_color_manager_v1::Request::Destroy => {}
+            wp_color_manager_v1::Request::GetOutput { id, output } => {
+                let Some(output) = Output::from_resource(&output) else {
+                    manager.post_error(
+                        wp_color_manager_v1::Error::UnsupportedFeature,
+                        "wl_output has no associated Output in this compositor",
+                    );
+                    return;
+                };
+
+                let color_output = output
+                    .user_data()
+                    .get_or_insert_threadsafe(ColorManagementOutputData::default);
+                let instance = data_init.init(id, ColorManagementOutputUserData::new(&output));
+                if state.output_image_description(&output).is_some() {
+                    instance.image_description_changed();
+                }
+                color_output.inner.lock().unwrap().instances.push(instance);
+            }
+            wp_color_manager_v1::Request::GetSurface { id, surface } => {
+                let already_attached = compositor::with_states(&surface, |states| {
+                    let data = states
+                        .data_map
+                        .get_or_insert_threadsafe(ColorManagementSurfaceData::default);
+                    let mut inner = data.inner.lock().unwrap();
+                    if inner.is_surface_resource_attached {
+                        return true;
+                    }
+                    inner.is_surface_resource_attached = true;
+                    false
+                });
+
+                if already_attached {
+                    manager.post_error(
+                        wp_color_manager_v1::Error::SurfaceExists,
+                        "wl_surface already has a wp_color_management_surface_v1 attached",
+                    );
+                    return;
+                }
+
+                data_init.init(id, ColorManagementSurfaceUserData::new(&surface));
+            }
+            wp_color_manager_v1::Request::GetSurfaceFeedback { id, surface } => {
+                // Feedback objects do not take the "one per surface" slot - a
+                // client can create as many as it likes.
+                let instance = data_init.init(id, ColorManagementSurfaceFeedbackUserData::new(&surface));
+                if let Some(description) = state.preferred_image_description(&surface) {
+                    instance.preferred_changed(description.id() as u32);
+                }
+                compositor::with_states(&surface, |states| {
+                    let data = states
+                        .data_map
+                        .get_or_insert_threadsafe(ColorManagementSurfaceData::default);
+                    data.inner.lock().unwrap().feedback_instances.push(instance);
+                });
+            }
+            wp_color_manager_v1::Request::CreateIccCreator { obj } => {
+                let cms = state.color_management_state();
+                if !cms
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .supported_features
+                    .contains(&Feature::IccV2V4)
+                {
+                    manager.post_error(
+                        wp_color_manager_v1::Error::UnsupportedFeature,
+                        "ICC-based image descriptions are not supported",
+                    );
+                    return;
+                }
+                data_init.init(obj, Mutex::new(Some(ImageDescriptionIccBuilder::default())));
+            }
+            wp_color_manager_v1::Request::CreateParametricCreator { obj } => {
+                let cms = state.color_management_state();
+                if !cms
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .supported_features
+                    .contains(&Feature::Parametric)
+                {
+                    manager.post_error(
+                        wp_color_manager_v1::Error::UnsupportedFeature,
+                        "parametric image descriptions are not supported",
+                    );
+                    return;
+                }
+                data_init.init(
+                    obj,
+                    Mutex::new(Some(ImageDescriptionParametricBuilder::default())),
+                );
+            }
+            _ => {
+                warn!("Unknown wp_color_manager_v1 request: {request:?}");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wp_color_management_output_v1
+// ---------------------------------------------------------------------------
+
+impl<D> Dispatch2<WpColorManagementOutputV1, D> for ColorManagementOutputUserData
+where
+    D: Dispatch<WpImageDescriptionV1, ImageDescriptionUserData>
+        + Dispatch<WpImageDescriptionV1, GlobalData>
+        + ColorManagementHandler
+        + 'static,
+{
+    fn request(
+        &self,
+        _state: &mut D,
+        _client: &Client,
+        _resource: &WpColorManagementOutputV1,
+        request: wp_color_management_output_v1::Request,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, D>,
+    ) {
+        match request {
+            wp_color_management_output_v1::Request::Destroy => {}
+            wp_color_management_output_v1::Request::GetImageDescription { image_description } => {
+                let Some(output) = self.output() else {
+                    let desc = data_init.init(image_description, GlobalData);
+                    desc.failed(
+                        wp_image_description_v1::Cause::NoOutput,
+                        "output no longer exists".into(),
+                    );
+                    return;
+                };
+
+                let description = _state.output_image_description(&output);
+
+                match description {
+                    Some(description) => {
+                        let id = description.id();
+                        let instance = data_init.init(
+                            image_description,
+                            ImageDescriptionUserData {
+                                description,
+                                allow_info: true,
+                            },
+                        );
+                        instance.ready(id as u32);
+                    }
+                    None => {
+                        // Spec: compositor must always have an image description
+                        // for every output. If the compositor hasn't set one yet,
+                        // fail gracefully — clients will retry on the next
+                        // image_description_changed event.
+                        let desc = data_init.init(image_description, GlobalData);
+                        desc.failed(
+                            wp_image_description_v1::Cause::Unsupported,
+                            "output does not have an image description configured yet".into(),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(&self, _state: &mut D, _client: ClientId, resource: &WpColorManagementOutputV1) {
+        if let Some(output) = self.output() {
+            if let Some(color_output) = output.user_data().get::<ColorManagementOutputData>() {
+                color_output
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .instances
+                    .retain(|i| i != resource);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wp_color_management_surface_v1
+// ---------------------------------------------------------------------------
+
+impl<D> Dispatch2<WpColorManagementSurfaceV1, D> for ColorManagementSurfaceUserData
+where
+    D: ColorManagementHandler + 'static,
+{
+    fn request(
+        &self,
+        state: &mut D,
+        _client: &Client,
+        resource: &WpColorManagementSurfaceV1,
+        request: wp_color_management_surface_v1::Request,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, D>,
+    ) {
+        match request {
+            wp_color_management_surface_v1::Request::Destroy => {
+                if let Some(surface) = self.surface() {
+                    compositor::with_states(&surface, |states| {
+                        if let Some(data) = states.data_map.get::<ColorManagementSurfaceData>() {
+                            data.inner.lock().unwrap().is_surface_resource_attached = false;
+                        }
+                        let mut cached = states.cached_state.get::<ColorManagementSurfaceCachedState>();
+                        *cached.pending() = ColorManagementSurfaceCachedState::default();
+                    });
+                }
+            }
+            wp_color_management_surface_v1::Request::SetImageDescription {
+                image_description,
+                render_intent,
+            } => {
+                let Some(surface) = self.surface() else {
+                    resource.post_error(
+                        wp_color_management_surface_v1::Error::Inert,
+                        "wl_surface was destroyed",
+                    );
+                    return;
+                };
+
+                let Some(desc_data) = image_description.data::<ImageDescriptionUserData>() else {
+                    resource.post_error(
+                        wp_color_management_surface_v1::Error::ImageDescription,
+                        "image description is not ready",
+                    );
+                    return;
+                };
+
+                let intent = match render_intent {
+                    WEnum::Value(v) => v,
+                    WEnum::Unknown(raw) => {
+                        resource.post_error(
+                            wp_color_management_surface_v1::Error::RenderIntent,
+                            format!("unknown rendering intent {raw}"),
+                        );
+                        return;
+                    }
+                };
+
+                let supported = state
+                    .color_management_state()
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .supported_rendering_intents
+                    .contains(&intent);
+                if !supported {
+                    resource.post_error(
+                        wp_color_management_surface_v1::Error::RenderIntent,
+                        format!("rendering intent {intent:?} is not supported"),
+                    );
+                    return;
+                }
+
+                let description = desc_data.description.clone();
+                compositor::with_states(&surface, |states| {
+                    let mut cached = states.cached_state.get::<ColorManagementSurfaceCachedState>();
+                    *cached.pending() = ColorManagementSurfaceCachedState {
+                        description: Some(description),
+                        render_intent: Some(intent),
+                    };
+                });
+            }
+            wp_color_management_surface_v1::Request::UnsetImageDescription => {
+                let Some(surface) = self.surface() else {
+                    resource.post_error(
+                        wp_color_management_surface_v1::Error::Inert,
+                        "wl_surface was destroyed",
+                    );
+                    return;
+                };
+
+                compositor::with_states(&surface, |states| {
+                    let mut cached = states.cached_state.get::<ColorManagementSurfaceCachedState>();
+                    *cached.pending() = ColorManagementSurfaceCachedState::default();
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(&self, _state: &mut D, _client: ClientId, _resource: &WpColorManagementSurfaceV1) {
+        if let Some(surface) = self.surface() {
+            compositor::with_states(&surface, |states| {
+                if let Some(data) = states.data_map.get::<ColorManagementSurfaceData>() {
+                    data.inner.lock().unwrap().is_surface_resource_attached = false;
+                }
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wp_color_management_surface_feedback_v1
+// ---------------------------------------------------------------------------
+
+impl<D> Dispatch2<WpColorManagementSurfaceFeedbackV1, D> for ColorManagementSurfaceFeedbackUserData
+where
+    D: Dispatch<WpImageDescriptionV1, ImageDescriptionUserData>
+        + Dispatch<WpImageDescriptionV1, GlobalData>
+        + ColorManagementHandler
+        + 'static,
+{
+    fn request(
+        &self,
+        _state: &mut D,
+        _client: &Client,
+        resource: &WpColorManagementSurfaceFeedbackV1,
+        request: wp_color_management_surface_feedback_v1::Request,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, D>,
+    ) {
+        match request {
+            wp_color_management_surface_feedback_v1::Request::Destroy => {}
+            wp_color_management_surface_feedback_v1::Request::GetPreferred { image_description }
+            | wp_color_management_surface_feedback_v1::Request::GetPreferredParametric {
+                image_description,
+            } => {
+                let Some(surface) = self.surface() else {
+                    resource.post_error(
+                        wp_color_management_surface_feedback_v1::Error::Inert,
+                        "wl_surface was destroyed",
+                    );
+                    return;
+                };
+
+                let description = _state.preferred_image_description(&surface);
+
+                let Some(description) = description else {
+                    let desc = data_init.init(image_description, GlobalData);
+                    desc.failed(
+                        wp_image_description_v1::Cause::Unsupported,
+                        "no preferred image description configured".into(),
+                    );
+                    return;
+                };
+
+                let id = description.id();
+                let instance = data_init.init(
+                    image_description,
+                    ImageDescriptionUserData {
+                        description,
+                        allow_info: true,
+                    },
+                );
+                instance.ready(id as u32);
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(&self, _state: &mut D, _client: ClientId, resource: &WpColorManagementSurfaceFeedbackV1) {
+        if let Some(surface) = self.surface() {
+            compositor::with_states(&surface, |states| {
+                if let Some(data) = states.data_map.get::<ColorManagementSurfaceData>() {
+                    data.inner
+                        .lock()
+                        .unwrap()
+                        .feedback_instances
+                        .retain(|i| i != resource);
+                }
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wp_image_description_v1
+// ---------------------------------------------------------------------------
+
+impl<D> Dispatch2<WpImageDescriptionV1, D> for ImageDescriptionUserData
+where
+    D: Dispatch<WpImageDescriptionInfoV1, GlobalData> + ColorManagementHandler + 'static,
+{
+    fn request(
+        &self,
+        _state: &mut D,
+        _client: &Client,
+        resource: &WpImageDescriptionV1,
+        request: wp_image_description_v1::Request,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, D>,
+    ) {
+        match request {
+            wp_image_description_v1::Request::Destroy => {}
+            wp_image_description_v1::Request::GetInformation { information } => {
+                if !self.allow_info {
+                    resource.post_error(
+                        wp_image_description_v1::Error::NoInformation,
+                        "get_information is not allowed on this image description object",
+                    );
+                    return;
+                }
+                let info = data_init.init(information, GlobalData);
+                // Queue rather than emit: `done` is a destructor event, and
+                // sending it here would free the object's user data before the
+                // backend finishes initialising it. Flushed by
+                // `ColorManagementState::flush_pending_info`.
+                _state
+                    .color_management_state()
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .pending_info
+                    .push((info, self.description.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(&self, state: &mut D, _client: ClientId, _resource: &WpImageDescriptionV1) {
+        // When the last protocol reference to a description is dropped the
+        // shared record will drop naturally through Arc; remove the weak entry
+        // from the de-dup cache so identities can age out.
+        super::drop_description(state.color_management_state(), &self.description.0);
+    }
+}
+
+impl<D> Dispatch2<WpImageDescriptionV1, D> for GlobalData
+where
+    D: ColorManagementHandler + 'static,
+{
+    fn request(
+        &self,
+        _state: &mut D,
+        _client: &Client,
+        resource: &WpImageDescriptionV1,
+        request: wp_image_description_v1::Request,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, D>,
+    ) {
+        match request {
+            wp_image_description_v1::Request::Destroy => {}
+            _ => resource.post_error(
+                wp_image_description_v1::Error::NotReady,
+                "image description object had already failed",
+            ),
+        }
+    }
+}
+
+impl<D> Dispatch2<WpImageDescriptionInfoV1, D> for GlobalData
+where
+    D: ColorManagementHandler + 'static,
+{
+    fn request(
+        &self,
+        _state: &mut D,
+        _client: &Client,
+        _resource: &WpImageDescriptionInfoV1,
+        _request: wp_image_description_info_v1::Request,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, D>,
+    ) {
+        // wp_image_description_info_v1 has no incoming requests.
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wp_image_description_creator_icc_v1
+// ---------------------------------------------------------------------------
+
+impl<D> Dispatch2<WpImageDescriptionCreatorIccV1, D> for Mutex<Option<ImageDescriptionIccBuilder>>
+where
+    D: Dispatch<WpImageDescriptionV1, ImageDescriptionUserData>
+        + Dispatch<WpImageDescriptionV1, GlobalData>
+        + ColorManagementHandler
+        + 'static,
+{
+    fn request(
+        &self,
+        state: &mut D,
+        _client: &Client,
+        resource: &WpImageDescriptionCreatorIccV1,
+        request: wp_image_description_creator_icc_v1::Request,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, D>,
+    ) {
+        match request {
+            wp_image_description_creator_icc_v1::Request::SetIccFile {
+                icc_profile,
+                offset,
+                length,
+            } => {
+                if !(1..=32 * 1024 * 1024).contains(&length) {
+                    resource.post_error(
+                        wp_image_description_creator_icc_v1::Error::BadSize,
+                        "ICC profile length out of range (0 < len <= 32 MiB)",
+                    );
+                    return;
+                }
+
+                let mut guard = self.lock().unwrap();
+                let Some(builder) = guard.as_mut() else {
+                    // Spec: creator is destroyed by `create`; receiving any other
+                    // request after that means the client re-used a destroyed id.
+                    return;
+                };
+
+                let file_bytes = match read_icc_file(icc_profile, offset, length) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        resource.post_error(
+                            wp_image_description_creator_icc_v1::Error::BadFd,
+                            format!("failed to read ICC file: {err}"),
+                        );
+                        return;
+                    }
+                };
+
+                if builder.set_data(file_bytes) {
+                    resource.post_error(
+                        wp_image_description_creator_icc_v1::Error::AlreadySet,
+                        "ICC file was already set",
+                    );
+                }
+            }
+            wp_image_description_creator_icc_v1::Request::Create { image_description } => {
+                let mut guard = self.lock().unwrap();
+                let Some(builder) = guard.take() else {
+                    return;
+                };
+
+                let contents = match builder.build() {
+                    Ok(c) => c,
+                    Err(DescriptionError::IncompleteSet) => {
+                        resource.post_error(
+                            wp_image_description_creator_icc_v1::Error::IncompleteSet,
+                            "ICC file was not set",
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        resource.post_error(
+                            wp_image_description_creator_icc_v1::Error::IncompleteSet,
+                            format!("ICC creation failed: {err}"),
+                        );
+                        return;
+                    }
+                };
+
+                let icc_bytes = match &contents {
+                    ImageDescriptionContents::Icc { data } => data.clone(),
+                    _ => unreachable!("IccBuilder only produces Icc contents"),
+                };
+
+                if !state.verify_icc(&icc_bytes) {
+                    let failed = data_init.init(image_description, GlobalData);
+                    failed.failed(
+                        wp_image_description_v1::Cause::Unsupported,
+                        "compositor rejected ICC profile".into(),
+                    );
+                    return;
+                }
+
+                let description = state
+                    .color_management_state()
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .intern(contents);
+                let id = description.id();
+                let instance = data_init.init(
+                    image_description,
+                    ImageDescriptionUserData {
+                        description,
+                        allow_info: false,
+                    },
+                );
+                instance.ready(id as u32);
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wp_image_description_creator_params_v1
+// ---------------------------------------------------------------------------
+
+impl<D> Dispatch2<WpImageDescriptionCreatorParamsV1, D> for Mutex<Option<ImageDescriptionParametricBuilder>>
+where
+    D: Dispatch<WpImageDescriptionV1, ImageDescriptionUserData>
+        + Dispatch<WpImageDescriptionV1, GlobalData>
+        + ColorManagementHandler
+        + 'static,
+{
+    fn request(
+        &self,
+        state: &mut D,
+        _client: &Client,
+        resource: &WpImageDescriptionCreatorParamsV1,
+        request: wp_image_description_creator_params_v1::Request,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, D>,
+    ) {
+        use wp_image_description_creator_params_v1::Error as Err;
+
+        match request {
+            wp_image_description_creator_params_v1::Request::SetTfNamed { tf } => {
+                with_builder(self, resource, |builder| {
+                    let tf = match tf {
+                        WEnum::Value(v) => v,
+                        WEnum::Unknown(raw) => {
+                            resource.post_error(Err::InvalidTf, format!("unknown transfer function {raw}"));
+                            return;
+                        }
+                    };
+                    if !is_tf_supported(state.color_management_state(), tf) {
+                        resource.post_error(Err::InvalidTf, "unsupported transfer function");
+                        return;
+                    }
+                    if builder.set_transfer_function(TransferFunctionSelection::Named(tf)) {
+                        resource.post_error(Err::AlreadySet, "transfer function already set");
+                    }
+                });
+            }
+            wp_image_description_creator_params_v1::Request::SetTfPower { eexp } => {
+                with_builder(self, resource, |builder| {
+                    if !is_feature_supported(state.color_management_state(), Feature::SetTfPower) {
+                        resource.post_error(Err::UnsupportedFeature, "set_tf_power is not supported");
+                        return;
+                    }
+                    // Spec: exponent in [1.0, 10.0] -> [10_000, 100_000].
+                    if !(10_000..=100_000).contains(&eexp) {
+                        resource.post_error(Err::InvalidTf, "power exponent out of range");
+                        return;
+                    }
+                    if builder.set_transfer_function(TransferFunctionSelection::Power { eexp }) {
+                        resource.post_error(Err::AlreadySet, "transfer function already set");
+                    }
+                });
+            }
+            wp_image_description_creator_params_v1::Request::SetPrimariesNamed { primaries } => {
+                with_builder(self, resource, |builder| {
+                    let primaries = match primaries {
+                        WEnum::Value(v) => v,
+                        WEnum::Unknown(raw) => {
+                            resource
+                                .post_error(Err::InvalidPrimariesNamed, format!("unknown primaries {raw}"));
+                            return;
+                        }
+                    };
+                    if !is_primaries_supported(state.color_management_state(), primaries) {
+                        resource.post_error(Err::InvalidPrimariesNamed, "unsupported primaries");
+                        return;
+                    }
+                    if builder.set_primaries(PrimariesSelection::Named(primaries)) {
+                        resource.post_error(Err::AlreadySet, "primaries already set");
+                    }
+                });
+            }
+            wp_image_description_creator_params_v1::Request::SetPrimaries {
+                r_x,
+                r_y,
+                g_x,
+                g_y,
+                b_x,
+                b_y,
+                w_x,
+                w_y,
+            } => {
+                with_builder(self, resource, |builder| {
+                    if !is_feature_supported(state.color_management_state(), Feature::SetPrimaries) {
+                        resource.post_error(Err::UnsupportedFeature, "set_primaries is not supported");
+                        return;
+                    }
+                    if builder.set_primaries(PrimariesSelection::Custom(ChromaticityCoords {
+                        red_x: r_x,
+                        red_y: r_y,
+                        green_x: g_x,
+                        green_y: g_y,
+                        blue_x: b_x,
+                        blue_y: b_y,
+                        white_x: w_x,
+                        white_y: w_y,
+                    })) {
+                        resource.post_error(Err::AlreadySet, "primaries already set");
+                    }
+                });
+            }
+            wp_image_description_creator_params_v1::Request::SetLuminances {
+                min_lum,
+                max_lum,
+                reference_lum,
+            } => {
+                with_builder(self, resource, |builder| {
+                    if !is_feature_supported(state.color_management_state(), Feature::SetLuminances) {
+                        resource.post_error(Err::UnsupportedFeature, "set_luminances is not supported");
+                        return;
+                    }
+                    // Spec: max/reference must be strictly greater than min
+                    // (min is * 10_000, the others are unscaled).
+                    if max_lum * 10_000 <= min_lum || reference_lum * 10_000 <= min_lum {
+                        resource.post_error(Err::InvalidLuminance, "invalid luminance range");
+                        return;
+                    }
+                    if builder.luminances.is_some() {
+                        resource.post_error(Err::AlreadySet, "luminances already set");
+                        return;
+                    }
+                    builder.luminances = Some(super::Luminances {
+                        min_lum_scaled: min_lum,
+                        max_lum,
+                        reference_lum,
+                    });
+                });
+            }
+            wp_image_description_creator_params_v1::Request::SetMasteringDisplayPrimaries {
+                r_x,
+                r_y,
+                g_x,
+                g_y,
+                b_x,
+                b_y,
+                w_x,
+                w_y,
+            } => {
+                with_builder(self, resource, |builder| {
+                    if !is_feature_supported(
+                        state.color_management_state(),
+                        Feature::SetMasteringDisplayPrimaries,
+                    ) {
+                        resource.post_error(
+                            Err::UnsupportedFeature,
+                            "set_mastering_display_primaries is not supported",
+                        );
+                        return;
+                    }
+                    if builder.set_mastering_display_primaries(ChromaticityCoords {
+                        red_x: r_x,
+                        red_y: r_y,
+                        green_x: g_x,
+                        green_y: g_y,
+                        blue_x: b_x,
+                        blue_y: b_y,
+                        white_x: w_x,
+                        white_y: w_y,
+                    }) {
+                        resource.post_error(Err::AlreadySet, "mastering primaries already set");
+                    }
+                });
+            }
+            wp_image_description_creator_params_v1::Request::SetMasteringLuminance { min_lum, max_lum } => {
+                with_builder(self, resource, |builder| {
+                    if !is_feature_supported(
+                        state.color_management_state(),
+                        Feature::SetMasteringDisplayPrimaries,
+                    ) {
+                        resource.post_error(
+                            Err::UnsupportedFeature,
+                            "set_mastering_luminance is not supported",
+                        );
+                        return;
+                    }
+                    // Spec: min_lum is *10_000; max_lum is unscaled. max > min.
+                    if max_lum * 10_000 <= min_lum {
+                        resource.post_error(Err::InvalidLuminance, "max <= min mastering luminance");
+                        return;
+                    }
+                    if builder.set_mastering_luminance(min_lum, max_lum) {
+                        resource.post_error(Err::AlreadySet, "mastering luminance already set");
+                    }
+                });
+            }
+            wp_image_description_creator_params_v1::Request::SetMaxCll { max_cll } => {
+                with_builder(self, resource, |builder| {
+                    if builder.set_max_cll(max_cll) {
+                        resource.post_error(Err::AlreadySet, "max_cll already set");
+                    }
+                });
+            }
+            wp_image_description_creator_params_v1::Request::SetMaxFall { max_fall } => {
+                with_builder(self, resource, |builder| {
+                    if builder.set_max_fall(max_fall) {
+                        resource.post_error(Err::AlreadySet, "max_fall already set");
+                    }
+                });
+            }
+            wp_image_description_creator_params_v1::Request::Create { image_description } => {
+                let mut guard = self.lock().unwrap();
+                let Some(builder) = guard.take() else {
+                    return;
+                };
+
+                let parametric = match builder.build() {
+                    Ok(p) => p,
+                    Err(DescriptionError::IncompleteSet) => {
+                        resource.post_error(Err::IncompleteSet, "required parameter missing");
+                        return;
+                    }
+                    Err(DescriptionError::InvalidLuminance) => {
+                        resource.post_error(Err::InvalidLuminance, "invalid luminance");
+                        return;
+                    }
+                    Err(DescriptionError::InconsistentSet) => {
+                        // No corresponding protocol error code - fall back to
+                        // the `failed` event.
+                        let failed = data_init.init(image_description, GlobalData);
+                        failed.failed(
+                            wp_image_description_v1::Cause::Unsupported,
+                            "inconsistent parametric parameters".into(),
+                        );
+                        return;
+                    }
+                };
+
+                let description = state
+                    .color_management_state()
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .intern(ImageDescriptionContents::Parametric(parametric));
+                let id = description.id();
+                let instance = data_init.init(
+                    image_description,
+                    ImageDescriptionUserData {
+                        description,
+                        allow_info: false,
+                    },
+                );
+                instance.ready(id as u32);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn with_builder<F>(
+    data: &Mutex<Option<ImageDescriptionParametricBuilder>>,
+    _resource: &WpImageDescriptionCreatorParamsV1,
+    f: F,
+) where
+    F: FnOnce(&mut ImageDescriptionParametricBuilder),
+{
+    let mut guard = data.lock().unwrap();
+    if let Some(builder) = guard.as_mut() {
+        f(builder);
+    }
+}
+
+fn is_feature_supported(state: &ColorManagementState, feature: Feature) -> bool {
+    state.inner.lock().unwrap().supported_features.contains(&feature)
+}
+
+fn is_tf_supported(state: &ColorManagementState, tf: TransferFunction) -> bool {
+    state.inner.lock().unwrap().supported_tf_named.contains(&tf)
+}
+
+fn is_primaries_supported(state: &ColorManagementState, primaries: Primaries) -> bool {
+    state
+        .inner
+        .lock()
+        .unwrap()
+        .supported_primaries_named
+        .contains(&primaries)
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+pub(super) fn emit_description_info(info: &WpImageDescriptionInfoV1, description: &ImageDescription) {
+    match description.contents() {
+        ImageDescriptionContents::Parametric(p) => {
+            match p.primaries {
+                PrimariesSelection::Named(name) => info.primaries_named(name),
+                PrimariesSelection::Custom(c) => info.primaries(
+                    c.red_x, c.red_y, c.green_x, c.green_y, c.blue_x, c.blue_y, c.white_x, c.white_y,
+                ),
+            }
+            match p.transfer_function {
+                TransferFunctionSelection::Named(name) => info.tf_named(name),
+                TransferFunctionSelection::Power { eexp } => info.tf_power(eexp),
+            }
+            if let Some(lum) = &p.luminances {
+                info.luminances(lum.min_lum_scaled, lum.max_lum, lum.reference_lum);
+            }
+            if let Some(mdp) = &p.mastering_display_primaries {
+                info.target_primaries(
+                    mdp.red_x,
+                    mdp.red_y,
+                    mdp.green_x,
+                    mdp.green_y,
+                    mdp.blue_x,
+                    mdp.blue_y,
+                    mdp.white_x,
+                    mdp.white_y,
+                );
+            }
+            if let Some((min, max)) = p.mastering_luminance {
+                info.target_luminance(min, max);
+            }
+            if let Some(cll) = p.max_cll {
+                info.target_max_cll(cll);
+            }
+            if let Some(fall) = p.max_fall {
+                info.target_max_fall(fall);
+            }
+        }
+        ImageDescriptionContents::Icc { .. } => {
+            // Phase 1 does not advertise ICC support; this branch is
+            // unreachable via the regular flow, but be defensive.
+            error!("ImageDescriptionInfo: ICC profiles not implemented");
+        }
+        ImageDescriptionContents::WindowsScrgb => {
+            error!("ImageDescriptionInfo: Windows-scRGB info emission not implemented");
+        }
+    }
+}
+
+fn read_icc_file(fd: std::os::fd::OwnedFd, offset: u32, length: u32) -> Result<Vec<u8>, std::io::Error> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::from(fd);
+    file.seek(SeekFrom::Start(offset as u64))?;
+    let mut buf = vec![0u8; length as usize];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}

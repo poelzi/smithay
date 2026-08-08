@@ -1,0 +1,1091 @@
+//! Implementation of the `wp_color_management_v1` Wayland protocol
+//!
+//! This module exposes the staging `color-management-v1` protocol at
+//! interface version 1, letting clients attach [`ImageDescription`]s to their
+//! surfaces and query the preferred description of a surface or output.
+//!
+//! The cached per-surface [`ColorManagementSurfaceCachedState`] is populated on
+//! commit and can be read by a renderer. Smithay's GLES renderer now honors
+//! that metadata for texture draws, while output-image-description plumbing
+//! into the final scanout path (for example DRM HDR metadata and output-frame
+//! configuration) remains staged follow-up work; see the HDR roadmap.
+//!
+//! The following subset is implemented:
+//!
+//! - Advertised features: `perceptual` rendering intent, `parametric` creator,
+//!   `set_mastering_display_primaries`, `extended_target_volume`.
+//! - Named transfer functions and primaries as configured by the compositor
+//!   via [`ColorManagementState::new`]. The minimum sensible set is
+//!   `{TransferFunction::Gamma22, TransferFunction::St2084Pq}` ×
+//!   `{Primaries::Srgb, Primaries::Bt2020}`, which matches Drakulix's
+//!   minimum-viable scope for fullscreen HDR clients.
+//! - `wp_color_management_surface_feedback_v1::preferred_changed` events are
+//!   emitted when a compositor calls
+//!   [`ColorManagementState::set_preferred_image_description`].
+//! - `wp_color_management_output_v1::image_description_changed` events are
+//!   emitted when a compositor calls
+//!   [`ColorManagementState::set_output_image_description`].
+//!
+//! Not yet implemented in this phase (returns `unsupported_feature`):
+//!
+//! - ICC creator (`icc_v2_v4` feature).
+//! - `create_windows_scrgb` (`windows_scrgb` feature).
+//! - Custom primaries via CIE xy (`set_primaries` feature).
+//! - Power-curve transfer functions (`set_tf_power` feature).
+//! - Explicit luminance ranges (`set_luminances` feature).
+//! - Interface version 2 extensions (`ready2`, `preferred_changed2`, and the
+//!   image-description reference interface). The global is bound at version 1.
+//!
+//! ### Example
+//!
+//! ```no_run
+//! # extern crate wayland_server;
+//! use smithay::{
+//!     output::Output,
+//!     reexports::{
+//!         wayland_protocols::wp::color_management::v1::server::wp_color_manager_v1::{Feature, Primaries, RenderIntent, TransferFunction},
+//!         wayland_server::protocol::wl_surface::WlSurface,
+//!     },
+//!     wayland::color_management::{
+//!         ColorManagementHandler, ColorManagementState, ImageDescription,
+//!     },
+//! };
+//!
+//! pub struct State {
+//!     color_management_state: ColorManagementState,
+//! }
+//!
+//! impl ColorManagementHandler for State {
+//!     fn color_management_state(&mut self) -> &mut ColorManagementState {
+//!         &mut self.color_management_state
+//!     }
+//! }
+//! smithay::delegate_dispatch2!(State);
+//!
+//! let mut display = wayland_server::Display::<State>::new().unwrap();
+//! let color_management_state = ColorManagementState::new::<State>(
+//!     &display.handle(),
+//!     [RenderIntent::Perceptual],
+//!     [
+//!         Feature::Parametric,
+//!         Feature::SetMasteringDisplayPrimaries,
+//!         Feature::ExtendedTargetVolume,
+//!     ],
+//!     [TransferFunction::Gamma22, TransferFunction::St2084Pq],
+//!     [Primaries::Srgb, Primaries::Bt2020],
+//! );
+//!
+//! let state = State { color_management_state };
+//! ```
+
+use std::{
+    collections::{HashMap, HashSet},
+    hash::{Hash, Hasher},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use tracing::warn;
+use wayland_protocols::wp::color_management::v1::server::{
+    wp_color_management_output_v1::WpColorManagementOutputV1,
+    wp_color_management_surface_feedback_v1::WpColorManagementSurfaceFeedbackV1,
+    wp_color_management_surface_v1::WpColorManagementSurfaceV1,
+    wp_color_manager_v1::{Feature, Primaries, RenderIntent, TransferFunction, WpColorManagerV1},
+    wp_image_description_creator_icc_v1::WpImageDescriptionCreatorIccV1,
+    wp_image_description_creator_params_v1::WpImageDescriptionCreatorParamsV1,
+    wp_image_description_info_v1::WpImageDescriptionInfoV1,
+    wp_image_description_v1::WpImageDescriptionV1,
+};
+use wayland_server::{
+    Dispatch, DisplayHandle, GlobalDispatch, Resource, Weak as WlWeak, backend::GlobalId,
+    protocol::wl_surface::WlSurface,
+};
+
+use crate::{output::Output, utils::user_data::UserDataMap, wayland::GlobalData};
+
+use super::compositor::{self, Cacheable};
+
+mod dispatch;
+
+#[cfg(test)]
+mod tests;
+
+/// Version of the color-management-v1 protocol that smithay currently binds.
+///
+/// Phase 1 advertises version 1. Version 2 features (`ready2`,
+/// `preferred_changed2`, `wp_image_description_reference_v1`) are
+/// intentionally deferred.
+pub const COLOR_MANAGER_VERSION: u32 = 1;
+
+/// Delegate type for the `wp_color_manager_v1` global and its child objects.
+#[derive(Debug)]
+pub struct ColorManagementState {
+    global: GlobalId,
+    inner: Arc<Mutex<Inner>>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    /// `wp_image_description_info_v1` objects whose events have not been sent
+    /// yet. See [`ColorManagementState::flush_pending_info`].
+    pending_info: Vec<(WpImageDescriptionInfoV1, ImageDescription)>,
+    supported_rendering_intents: HashSet<RenderIntent>,
+    supported_features: HashSet<Feature>,
+    supported_tf_named: HashSet<TransferFunction>,
+    supported_primaries_named: HashSet<Primaries>,
+    known_image_descriptions: HashMap<ImageDescriptionContents, Weak<ImageDescriptionInternal>>,
+}
+
+impl Inner {
+    fn intern(&mut self, contents: ImageDescriptionContents) -> ImageDescription {
+        if let Some(existing) = self
+            .known_image_descriptions
+            .get(&contents)
+            .and_then(Weak::upgrade)
+        {
+            return ImageDescription(existing);
+        }
+        let id = next_description_id();
+        let arc = Arc::new(ImageDescriptionInternal {
+            id,
+            contents: contents.clone(),
+            user_data: UserDataMap::new(),
+        });
+        self.known_image_descriptions
+            .insert(contents, Arc::downgrade(&arc));
+        ImageDescription(arc)
+    }
+
+    fn forget(&mut self, desc: &Arc<ImageDescriptionInternal>) {
+        self.known_image_descriptions
+            .retain(|_, weak| !matches!(weak.upgrade(), Some(live) if Arc::ptr_eq(&live, desc)));
+    }
+}
+
+/// Events initiated by clients interacting with the color manager.
+pub trait ColorManagementHandler {
+    /// Access to the protocol state.
+    fn color_management_state(&mut self) -> &mut ColorManagementState;
+
+    /// Resolve the image description currently advertised for `output`.
+    ///
+    /// The default consults [`ColorManagementState`] first and then falls back
+    /// to [`Output::preferred_image_description`][crate::output::Output::preferred_image_description]
+    /// so compositors that only populate the `Output` metadata still answer
+    /// `wp_color_management_output_v1.get_image_description` queries.
+    #[allow(unused_variables)]
+    fn output_image_description(&mut self, output: &Output) -> Option<ImageDescription> {
+        self.color_management_state().output_image_description(output)
+    }
+
+    /// Resolve the preferred image description currently advertised for
+    /// `surface`.
+    ///
+    /// The default uses the per-surface value previously set through
+    /// [`ColorManagementState::set_preferred_image_description`]. Compositors
+    /// that derive the preference dynamically from routing state (for example
+    /// the surface's current output) can override this.
+    #[allow(unused_variables)]
+    fn preferred_image_description(&mut self, surface: &WlSurface) -> Option<ImageDescription> {
+        self.color_management_state().preferred_image_description(surface)
+    }
+
+    /// Verify an ICC profile provided by a client.
+    ///
+    /// Called once per ICC creator `create` request when the
+    /// [`Feature::IccV2V4`] feature is advertised. The default rejects all
+    /// ICC profiles (safe for compositors that do not yet parse ICC).
+    #[allow(unused_variables)]
+    fn verify_icc(&mut self, icc_data: &[u8]) -> bool {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Image descriptions
+// ---------------------------------------------------------------------------
+
+static NEXT_DESCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_description_id() -> u64 {
+    // Spec: "Compositors must not recycle image description id numbers."
+    // `fetch_add` is monotonically increasing and 64 bits is far more than
+    // any process will ever exhaust.
+    NEXT_DESCRIPTION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A reference-counted, immutable image description.
+///
+/// Returned from the build methods on [`ColorManagementState`] and from the
+/// cached per-surface state. Cheap to clone (the underlying record is shared
+/// via [`Arc`]).
+#[derive(Debug, Clone)]
+pub struct ImageDescription(Arc<ImageDescriptionInternal>);
+
+impl ImageDescription {
+    /// Compositor-wide unique identity, as required by the spec.
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    /// The colorimetric contents of this description.
+    pub fn contents(&self) -> &ImageDescriptionContents {
+        &self.0.contents
+    }
+
+    /// Optional user data attached to this image description.
+    pub fn user_data(&self) -> &UserDataMap {
+        &self.0.user_data
+    }
+
+    /// Convert this protocol-side handle into the renderer-facing
+    /// [`RenderImageDescription`][`crate::utils::color::ImageDescription`].
+    ///
+    /// Returns [`None`] for ICC-based and Windows-scRGB descriptions —
+    /// those require Phase 4+ renderer support that has not yet landed.
+    /// The normal parametric path always returns [`Some`].
+    pub fn to_render_description(&self) -> Option<crate::utils::color::ImageDescription> {
+        render_description_from_contents(&self.0.contents)
+    }
+}
+
+fn render_description_from_contents(
+    contents: &ImageDescriptionContents,
+) -> Option<crate::utils::color::ImageDescription> {
+    use crate::utils::color as rc;
+    let ImageDescriptionContents::Parametric(p) = contents else {
+        return None;
+    };
+
+    let primaries = match p.primaries {
+        PrimariesSelection::Named(named) => render_primaries_from_named(named)?,
+        PrimariesSelection::Custom(c) => rc::Primaries::from_scaled(
+            c.red_x, c.red_y, c.green_x, c.green_y, c.blue_x, c.blue_y, c.white_x, c.white_y,
+        ),
+    };
+    let transfer_function = match p.transfer_function {
+        TransferFunctionSelection::Named(named) => render_tf_from_named(named)?,
+        TransferFunctionSelection::Power { eexp } => rc::TransferFunction::Power(eexp as f32 / 10_000.0),
+    };
+    let luminance = p.luminances.map(|l| rc::Luminance {
+        min: l.min_lum_scaled as f32 / 10_000.0,
+        max: l.max_lum as f32,
+        reference: l.reference_lum as f32,
+    });
+    let mastering_display = match (p.mastering_display_primaries, p.mastering_luminance) {
+        (Some(prim), Some((min_scaled, max))) => Some(rc::MasteringDisplay {
+            primaries: rc::Primaries::from_scaled(
+                prim.red_x,
+                prim.red_y,
+                prim.green_x,
+                prim.green_y,
+                prim.blue_x,
+                prim.blue_y,
+                prim.white_x,
+                prim.white_y,
+            ),
+            luminance: rc::Luminance {
+                min: min_scaled as f32 / 10_000.0,
+                max: max as f32,
+                // Reference white is not part of the mastering metadata in the protocol.
+                reference: max as f32,
+            },
+        }),
+        (Some(prim), None) => Some(rc::MasteringDisplay {
+            primaries: rc::Primaries::from_scaled(
+                prim.red_x,
+                prim.red_y,
+                prim.green_x,
+                prim.green_y,
+                prim.blue_x,
+                prim.blue_y,
+                prim.white_x,
+                prim.white_y,
+            ),
+            luminance: rc::Luminance::HDR10,
+        }),
+        _ => None,
+    };
+
+    Some(rc::ImageDescription {
+        primaries,
+        transfer_function,
+        luminance,
+        mastering_display,
+        max_cll: p.max_cll.map(|v| v as f32),
+        max_fall: p.max_fall.map(|v| v as f32),
+    })
+}
+
+fn render_primaries_from_named(named: Primaries) -> Option<crate::utils::color::Primaries> {
+    use crate::utils::color as rc;
+    // Values from BT.709, BT.601 PAL/NTSC, BT.2020, SMPTE ST 428, SMPTE RP 431,
+    // SMPTE EG 432, ISO 12640 (Adobe RGB). PAL-M and generic-film use
+    // Illuminant C (x=0.310, y=0.316).
+    Some(match named {
+        Primaries::Srgb => rc::Primaries::SRGB,
+        Primaries::Bt2020 => rc::Primaries::BT2020,
+        Primaries::DciP3 => rc::Primaries::DCI_P3,
+        Primaries::DisplayP3 => rc::Primaries::DISPLAY_P3,
+        Primaries::AdobeRgb => rc::Primaries::ADOBE_RGB,
+        Primaries::PalM => rc::Primaries {
+            red: (0.670, 0.330),
+            green: (0.210, 0.710),
+            blue: (0.140, 0.080),
+            white: (0.310, 0.316),
+        },
+        Primaries::Pal => rc::Primaries {
+            red: (0.640, 0.330),
+            green: (0.290, 0.600),
+            blue: (0.150, 0.060),
+            white: (0.3127, 0.3290),
+        },
+        Primaries::Ntsc => rc::Primaries {
+            red: (0.630, 0.340),
+            green: (0.310, 0.595),
+            blue: (0.155, 0.070),
+            white: (0.3127, 0.3290),
+        },
+        Primaries::GenericFilm => rc::Primaries {
+            red: (0.681, 0.319),
+            green: (0.243, 0.692),
+            blue: (0.145, 0.049),
+            white: (0.310, 0.316),
+        },
+        Primaries::Cie1931Xyz => rc::Primaries {
+            red: (1.0, 0.0),
+            green: (0.0, 1.0),
+            blue: (0.0, 0.0),
+            white: (1.0 / 3.0, 1.0 / 3.0),
+        },
+        _ => return None,
+    })
+}
+
+fn render_tf_from_named(named: TransferFunction) -> Option<crate::utils::color::TransferFunction> {
+    use crate::utils::color as rc;
+    Some(match named {
+        TransferFunction::Bt1886 => rc::TransferFunction::Bt1886,
+        TransferFunction::Gamma22 => rc::TransferFunction::Gamma22,
+        TransferFunction::Gamma28 => rc::TransferFunction::Gamma28,
+        TransferFunction::Srgb => rc::TransferFunction::Srgb,
+        TransferFunction::ExtLinear => rc::TransferFunction::Linear,
+        TransferFunction::St2084Pq => rc::TransferFunction::St2084Pq,
+        TransferFunction::Hlg => rc::TransferFunction::Hlg,
+        // Logarithmic / xvYCC / ST428 / CompoundPower_2_4 aren't exposed to
+        // renderers in Phase 2 — they'd need dedicated shader paths. Fall
+        // through for unknown / deprecated values too.
+        _ => return None,
+    })
+}
+
+fn primaries_selection_from_render(primaries: &crate::utils::color::Primaries) -> PrimariesSelection {
+    use crate::utils::color::Primaries as RcPrimaries;
+
+    let named = if *primaries == RcPrimaries::SRGB {
+        Some(Primaries::Srgb)
+    } else if *primaries == RcPrimaries::BT2020 {
+        Some(Primaries::Bt2020)
+    } else if *primaries == RcPrimaries::DCI_P3 {
+        Some(Primaries::DciP3)
+    } else if *primaries == RcPrimaries::DISPLAY_P3 {
+        Some(Primaries::DisplayP3)
+    } else if *primaries == RcPrimaries::ADOBE_RGB {
+        Some(Primaries::AdobeRgb)
+    } else {
+        None
+    };
+
+    named
+        .map(PrimariesSelection::Named)
+        .unwrap_or_else(|| PrimariesSelection::Custom(chromaticity_coords_from_render(primaries)))
+}
+
+fn transfer_selection_from_render(tf: crate::utils::color::TransferFunction) -> TransferFunctionSelection {
+    use crate::utils::color::TransferFunction as RcTf;
+
+    match tf {
+        RcTf::Bt1886 => TransferFunctionSelection::Named(TransferFunction::Bt1886),
+        RcTf::Gamma22 => TransferFunctionSelection::Named(TransferFunction::Gamma22),
+        RcTf::Gamma28 => TransferFunctionSelection::Named(TransferFunction::Gamma28),
+        RcTf::Srgb => TransferFunctionSelection::Named(TransferFunction::Srgb),
+        RcTf::Linear => TransferFunctionSelection::Named(TransferFunction::ExtLinear),
+        RcTf::St2084Pq => TransferFunctionSelection::Named(TransferFunction::St2084Pq),
+        RcTf::Hlg => TransferFunctionSelection::Named(TransferFunction::Hlg),
+        RcTf::Power(exp) => TransferFunctionSelection::Power {
+            eexp: (exp.clamp(1.0, 10.0) * 10_000.0).round() as u32,
+        },
+    }
+}
+
+fn chromaticity_coords_from_render(primaries: &crate::utils::color::Primaries) -> ChromaticityCoords {
+    ChromaticityCoords {
+        red_x: scale_xy(primaries.red.0),
+        red_y: scale_xy(primaries.red.1),
+        green_x: scale_xy(primaries.green.0),
+        green_y: scale_xy(primaries.green.1),
+        blue_x: scale_xy(primaries.blue.0),
+        blue_y: scale_xy(primaries.blue.1),
+        white_x: scale_xy(primaries.white.0),
+        white_y: scale_xy(primaries.white.1),
+    }
+}
+
+fn luminances_from_render(luminance: crate::utils::color::Luminance) -> Luminances {
+    Luminances {
+        min_lum_scaled: scale_luminance_min(luminance.min),
+        max_lum: scale_luminance(luminance.max),
+        reference_lum: scale_luminance(luminance.reference),
+    }
+}
+
+fn scale_xy(value: f32) -> i32 {
+    (value * 1_000_000.0).round() as i32
+}
+
+fn scale_luminance_min(value: f32) -> u32 {
+    (value.max(0.0) * 10_000.0).round() as u32
+}
+
+fn scale_luminance(value: f32) -> u32 {
+    value.max(0.0).round() as u32
+}
+
+fn parametric_from_render_description(
+    description: &crate::utils::color::ImageDescription,
+) -> ImageDescriptionParametric {
+    ImageDescriptionParametric {
+        primaries: primaries_selection_from_render(&description.primaries),
+        transfer_function: transfer_selection_from_render(description.transfer_function),
+        luminances: description.luminance.map(luminances_from_render),
+        mastering_display_primaries: description
+            .mastering_display
+            .map(|display| chromaticity_coords_from_render(&display.primaries)),
+        mastering_luminance: description.mastering_display.map(|display| {
+            (
+                scale_luminance_min(display.luminance.min),
+                scale_luminance(display.luminance.max),
+            )
+        }),
+        max_cll: description.max_cll.map(scale_luminance),
+        max_fall: description.max_fall.map(scale_luminance),
+    }
+}
+
+impl PartialEq for ImageDescription {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for ImageDescription {}
+
+impl Hash for ImageDescription {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.id.hash(state);
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ImageDescriptionInternal {
+    id: u64,
+    contents: ImageDescriptionContents,
+    user_data: UserDataMap,
+}
+
+/// The parsed contents of an [`ImageDescription`].
+///
+/// Only the parametric variant is constructible in Phase 1. ICC and
+/// Windows-scRGB descriptions require features that are not yet advertised.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ImageDescriptionContents {
+    /// An ICC-profile-based description.
+    Icc {
+        /// ICC profile bytes (verified by [`ColorManagementHandler::verify_icc`]).
+        data: Arc<[u8]>,
+    },
+    /// A parametric description built from named primaries + transfer function
+    /// and optional HDR metadata.
+    Parametric(ImageDescriptionParametric),
+    /// The Windows-scRGB pre-defined description.
+    WindowsScrgb,
+}
+
+/// Parametric image description parameters.
+///
+/// All CIE xy coordinates are `× 1_000_000` and all luminance `min_lum`
+/// values are `× 10_000`, matching the wire encoding.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ImageDescriptionParametric {
+    /// Primary color volume primaries.
+    pub primaries: PrimariesSelection,
+    /// Transfer characteristic.
+    pub transfer_function: TransferFunctionSelection,
+    /// Primary color volume luminance range + reference white.
+    ///
+    /// Unset by default; populated when the client sends `set_luminances` (gated
+    /// behind [`Feature::SetLuminances`] and not yet accepted in this phase).
+    pub luminances: Option<Luminances>,
+    /// Mastering display primaries (target color volume corners).
+    pub mastering_display_primaries: Option<ChromaticityCoords>,
+    /// Mastering luminance range (`(min × 10_000, max)`).
+    pub mastering_luminance: Option<(u32, u32)>,
+    /// Maximum content light level, cd/m².
+    pub max_cll: Option<u32>,
+    /// Maximum frame-average light level, cd/m².
+    pub max_fall: Option<u32>,
+}
+
+/// Primary color volume primaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrimariesSelection {
+    /// A compositor-advertised named set.
+    Named(Primaries),
+    /// Explicit CIE xy coordinates (requires [`Feature::SetPrimaries`], not
+    /// supported in Phase 1).
+    Custom(ChromaticityCoords),
+}
+
+/// Transfer characteristic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransferFunctionSelection {
+    /// A compositor-advertised named function.
+    Named(TransferFunction),
+    /// A power curve with `exponent = eexp / 10_000` (requires
+    /// [`Feature::SetTfPower`], not supported in Phase 1).
+    Power {
+        /// Raw wire value `exponent * 10_000`, range `[10_000, 100_000]`.
+        eexp: u32,
+    },
+}
+
+/// CIE 1931 xy chromaticity coordinates, `× 1_000_000`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChromaticityCoords {
+    /// Red x
+    pub red_x: i32,
+    /// Red y
+    pub red_y: i32,
+    /// Green x
+    pub green_x: i32,
+    /// Green y
+    pub green_y: i32,
+    /// Blue x
+    pub blue_x: i32,
+    /// Blue y
+    pub blue_y: i32,
+    /// White x
+    pub white_x: i32,
+    /// White y
+    pub white_y: i32,
+}
+
+/// Primary color volume luminance + reference white.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Luminances {
+    /// Minimum, `× 10_000` in cd/m².
+    pub min_lum_scaled: u32,
+    /// Maximum, cd/m².
+    pub max_lum: u32,
+    /// Reference white, cd/m².
+    pub reference_lum: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Creator builders
+// ---------------------------------------------------------------------------
+
+/// State of an in-progress [`ImageDescriptionContents::Parametric`] build.
+///
+/// Mutated by the dispatch layer as the client issues `set_*` requests on
+/// `wp_image_description_creator_params_v1`. Consumed by `create`.
+#[derive(Debug, Default)]
+pub struct ImageDescriptionParametricBuilder {
+    primaries: Option<PrimariesSelection>,
+    transfer_function: Option<TransferFunctionSelection>,
+    luminances: Option<Luminances>,
+    mastering_display_primaries: Option<ChromaticityCoords>,
+    mastering_luminance: Option<(u32, u32)>,
+    max_cll: Option<u32>,
+    max_fall: Option<u32>,
+}
+
+impl ImageDescriptionParametricBuilder {
+    /// Set the transfer function. Returns `true` if a value was already set
+    /// (callers must raise an `already_set` protocol error in that case).
+    pub fn set_transfer_function(&mut self, tf: TransferFunctionSelection) -> bool {
+        let already = self.transfer_function.is_some();
+        self.transfer_function = Some(tf);
+        already
+    }
+
+    /// Set the primaries. Returns `true` if a value was already set.
+    pub fn set_primaries(&mut self, primaries: PrimariesSelection) -> bool {
+        let already = self.primaries.is_some();
+        self.primaries = Some(primaries);
+        already
+    }
+
+    /// Set the mastering display primaries. Returns `true` if already set.
+    pub fn set_mastering_display_primaries(&mut self, coords: ChromaticityCoords) -> bool {
+        let already = self.mastering_display_primaries.is_some();
+        self.mastering_display_primaries = Some(coords);
+        already
+    }
+
+    /// Set the mastering luminance range. Returns `true` if already set.
+    pub fn set_mastering_luminance(&mut self, min_scaled: u32, max: u32) -> bool {
+        let already = self.mastering_luminance.is_some();
+        self.mastering_luminance = Some((min_scaled, max));
+        already
+    }
+
+    /// Set max content light level. Returns `true` if already set.
+    pub fn set_max_cll(&mut self, max_cll: u32) -> bool {
+        let already = self.max_cll.is_some();
+        self.max_cll = Some(max_cll);
+        already
+    }
+
+    /// Set max frame-average light level. Returns `true` if already set.
+    pub fn set_max_fall(&mut self, max_fall: u32) -> bool {
+        let already = self.max_fall.is_some();
+        self.max_fall = Some(max_fall);
+        already
+    }
+
+    /// Consume the builder and produce a parametric description.
+    ///
+    /// Errors if the mandatory primaries or transfer function are missing,
+    /// or if the parameter combination is inconsistent.
+    pub fn build(self) -> Result<ImageDescriptionParametric, DescriptionError> {
+        let primaries = self.primaries.ok_or(DescriptionError::IncompleteSet)?;
+        let transfer_function = self.transfer_function.ok_or(DescriptionError::IncompleteSet)?;
+
+        if let (Some(cll), Some(fall)) = (self.max_cll, self.max_fall) {
+            if fall > cll {
+                return Err(DescriptionError::InvalidLuminance);
+            }
+        }
+
+        Ok(ImageDescriptionParametric {
+            primaries,
+            transfer_function,
+            luminances: self.luminances,
+            mastering_display_primaries: self.mastering_display_primaries,
+            mastering_luminance: self.mastering_luminance,
+            max_cll: self.max_cll,
+            max_fall: self.max_fall,
+        })
+    }
+}
+
+/// State of an in-progress [`ImageDescriptionContents::Icc`] build.
+#[derive(Debug, Default)]
+pub struct ImageDescriptionIccBuilder {
+    data: Option<Vec<u8>>,
+}
+
+impl ImageDescriptionIccBuilder {
+    /// Replace the ICC data. Returns `true` if data was already set.
+    pub fn set_data(&mut self, data: Vec<u8>) -> bool {
+        let already = self.data.is_some();
+        self.data = Some(data);
+        already
+    }
+
+    /// Consume the builder and produce the ICC contents.
+    pub fn build(self) -> Result<ImageDescriptionContents, DescriptionError> {
+        let data = self.data.ok_or(DescriptionError::IncompleteSet)?;
+        Ok(ImageDescriptionContents::Icc { data: data.into() })
+    }
+}
+
+/// Errors produced when validating a creator's parameter set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DescriptionError {
+    /// A required parameter was not set.
+    #[error("required parameter was not set")]
+    IncompleteSet,
+    /// The combination of parameters is not valid.
+    #[error("invalid combination of parameters")]
+    InconsistentSet,
+    /// A luminance value or range was not valid.
+    #[error("invalid luminance")]
+    InvalidLuminance,
+}
+
+// ---------------------------------------------------------------------------
+// Cached per-surface state
+// ---------------------------------------------------------------------------
+
+/// Double-buffered image description attached to a [`WlSurface`].
+///
+/// Accessible via [`compositor::with_states`]:
+///
+/// ```no_run
+/// use smithay::wayland::compositor;
+/// use smithay::wayland::color_management::ColorManagementSurfaceCachedState;
+///
+/// # let surface: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface = todo!();
+/// compositor::with_states(&surface, |states| {
+///     let mut cached = states.cached_state.get::<ColorManagementSurfaceCachedState>();
+///     if let Some(description) = cached.current().image_description() {
+///         dbg!(description.id());
+///     }
+/// });
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct ColorManagementSurfaceCachedState {
+    description: Option<ImageDescription>,
+    render_intent: Option<RenderIntent>,
+}
+
+impl ColorManagementSurfaceCachedState {
+    /// The committed image description, if any.
+    pub fn image_description(&self) -> Option<&ImageDescription> {
+        self.description.as_ref()
+    }
+
+    /// The committed rendering intent, if any.
+    pub fn render_intent(&self) -> Option<RenderIntent> {
+        self.render_intent
+    }
+}
+
+impl Cacheable for ColorManagementSurfaceCachedState {
+    fn commit(&mut self, _dh: &DisplayHandle) -> Self {
+        self.clone()
+    }
+
+    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
+        *into = self;
+    }
+}
+
+/// Data attached to a [`WlSurface`] while it has a live
+/// `wp_color_management_surface_v1` object, used to enforce the
+/// `surface_exists` protocol error on a second `get_surface` call and to keep
+/// per-surface feedback objects reachable.
+#[derive(Debug, Default)]
+struct ColorManagementSurfaceData {
+    inner: Mutex<ColorManagementSurfaceDataInner>,
+}
+
+#[derive(Debug, Default)]
+struct ColorManagementSurfaceDataInner {
+    is_surface_resource_attached: bool,
+    preferred: Option<ImageDescription>,
+    feedback_instances: Vec<WpColorManagementSurfaceFeedbackV1>,
+}
+
+#[derive(Debug, Default)]
+struct ColorManagementOutputData {
+    inner: Mutex<ColorManagementOutputDataInner>,
+}
+
+#[derive(Debug, Default)]
+struct ColorManagementOutputDataInner {
+    description: Option<ImageDescription>,
+    instances: Vec<WpColorManagementOutputV1>,
+}
+
+/// Surface-side user data attached to a `wp_color_management_surface_v1`.
+#[derive(Debug)]
+pub struct ColorManagementSurfaceUserData(WlWeak<WlSurface>);
+
+/// Surface-side user data attached to a `wp_color_management_surface_feedback_v1`.
+#[derive(Debug)]
+pub struct ColorManagementSurfaceFeedbackUserData(WlWeak<WlSurface>);
+
+/// Output-side user data attached to a `wp_color_management_output_v1`.
+#[derive(Debug)]
+pub struct ColorManagementOutputUserData(crate::output::WeakOutput);
+
+/// User data for a `wp_image_description_v1` object that is backed by a known
+/// description and allows `get_information`.
+#[derive(Debug)]
+pub struct ImageDescriptionUserData {
+    description: ImageDescription,
+    allow_info: bool,
+}
+
+impl ImageDescriptionUserData {
+    /// The image description this resource is bound to.
+    pub fn description(&self) -> &ImageDescription {
+        &self.description
+    }
+
+    /// Whether `get_information` is permitted on this resource.
+    pub fn allow_info(&self) -> bool {
+        self.allow_info
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public accessors
+// ---------------------------------------------------------------------------
+
+/// Returns the image description and rendering intent currently committed on
+/// `surface`, if any.
+pub fn get_surface_image_description(surface: &WlSurface) -> Option<(ImageDescription, RenderIntent)> {
+    compositor::with_states(surface, |states| {
+        let mut cached = states.cached_state.get::<ColorManagementSurfaceCachedState>();
+        let current = cached.current();
+        current
+            .description
+            .clone()
+            .map(|desc| (desc, current.render_intent.unwrap_or(RenderIntent::Perceptual)))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// ColorManagementState impl
+// ---------------------------------------------------------------------------
+
+impl ColorManagementState {
+    /// Register a new `wp_color_manager_v1` global.
+    ///
+    /// `RenderIntent::Perceptual` is mandatory per the spec; the
+    /// implementation logs a warning if it is missing from
+    /// `supported_rendering_intents` but otherwise still registers it.
+    ///
+    /// `supported_features` controls which creator-side requests raise
+    /// `unsupported_feature`. See the module-level docs for which features
+    /// this phase actually honors.
+    pub fn new<D>(
+        display: &DisplayHandle,
+        supported_rendering_intents: impl IntoIterator<Item = RenderIntent>,
+        supported_features: impl IntoIterator<Item = Feature>,
+        supported_tf_named: impl IntoIterator<Item = TransferFunction>,
+        supported_primaries_named: impl IntoIterator<Item = Primaries>,
+    ) -> Self
+    where
+        D: GlobalDispatch<WpColorManagerV1, GlobalData>
+            + Dispatch<WpColorManagerV1, GlobalData>
+            + Dispatch<WpColorManagementOutputV1, ColorManagementOutputUserData>
+            + Dispatch<WpColorManagementSurfaceV1, ColorManagementSurfaceUserData>
+            + Dispatch<WpColorManagementSurfaceFeedbackV1, ColorManagementSurfaceFeedbackUserData>
+            + Dispatch<WpImageDescriptionV1, ImageDescriptionUserData>
+            + Dispatch<WpImageDescriptionV1, GlobalData>
+            + Dispatch<WpImageDescriptionInfoV1, GlobalData>
+            + Dispatch<WpImageDescriptionCreatorIccV1, Mutex<Option<ImageDescriptionIccBuilder>>>
+            + Dispatch<WpImageDescriptionCreatorParamsV1, Mutex<Option<ImageDescriptionParametricBuilder>>>
+            + ColorManagementHandler
+            + 'static,
+    {
+        let mut supported_rendering_intents: HashSet<RenderIntent> =
+            supported_rendering_intents.into_iter().collect();
+        if !supported_rendering_intents.contains(&RenderIntent::Perceptual) {
+            warn!(
+                "ColorManagementState: `RenderIntent::Perceptual` is required by the protocol; \
+                 smithay is injecting it into the advertised intent set."
+            );
+            supported_rendering_intents.insert(RenderIntent::Perceptual);
+        }
+
+        let inner = Arc::new(Mutex::new(Inner {
+            pending_info: Vec::new(),
+            supported_rendering_intents,
+            supported_features: supported_features.into_iter().collect(),
+            supported_tf_named: supported_tf_named.into_iter().collect(),
+            supported_primaries_named: supported_primaries_named.into_iter().collect(),
+            known_image_descriptions: HashMap::new(),
+        }));
+
+        let global = display.create_global::<D, WpColorManagerV1, _>(COLOR_MANAGER_VERSION, GlobalData);
+
+        ColorManagementState { global, inner }
+    }
+
+    /// Returns the `wp_color_manager_v1` global id.
+    pub fn global(&self) -> GlobalId {
+        self.global.clone()
+    }
+
+    /// Build (or return a cached) parametric [`ImageDescription`].
+    ///
+    /// Useful for constructing output / preferred-surface descriptions from
+    /// compositor-side sources (EDID, configuration files, test fixtures).
+    pub fn build_parametric(&self, parametric: ImageDescriptionParametric) -> ImageDescription {
+        self.inner
+            .lock()
+            .unwrap()
+            .intern(ImageDescriptionContents::Parametric(parametric))
+    }
+
+    /// Build (or return a cached) ICC [`ImageDescription`].
+    pub fn build_icc(&self, data: Arc<[u8]>) -> ImageDescription {
+        self.inner
+            .lock()
+            .unwrap()
+            .intern(ImageDescriptionContents::Icc { data })
+    }
+
+    /// Build (or return a cached) parametric [`ImageDescription`] from a
+    /// renderer-facing description.
+    ///
+    /// This is primarily useful for bridging compositor-side output metadata
+    /// stored as [`crate::utils::color::ImageDescription`] into protocol
+    /// objects returned by `wp_color_management_v1` queries.
+    pub fn image_description_from_render_description(
+        &self,
+        description: crate::utils::color::ImageDescription,
+    ) -> ImageDescription {
+        self.build_parametric(parametric_from_render_description(&description))
+    }
+
+    /// Set the image description advertised for `output`.
+    ///
+    /// Sends `image_description_changed` to every live
+    /// `wp_color_management_output_v1` bound to this output. Stores the
+    /// description in the output's user-data for later retrieval.
+    pub fn set_output_image_description(&self, output: &Output, description: ImageDescription) {
+        if let Some(render_description) = description.to_render_description() {
+            output.set_preferred_image_description(Some(render_description));
+        }
+        let data = output
+            .user_data()
+            .get_or_insert_threadsafe(ColorManagementOutputData::default);
+        let instances: Vec<_> = {
+            let mut inner = data.inner.lock().unwrap();
+            inner.description = Some(description);
+            inner.instances.iter().cloned().collect()
+        };
+        for instance in instances.iter().filter(|r| r.is_alive()) {
+            instance.image_description_changed();
+        }
+    }
+
+    /// Returns the image description currently advertised for `output`, if
+    /// any.
+    ///
+    /// This first consults the explicit protocol-side state populated by
+    /// [`ColorManagementState::set_output_image_description`]. If that was not
+    /// set, it falls back to [`Output::preferred_image_description`][crate::output::Output::preferred_image_description]
+    /// and converts the renderer-facing metadata into a protocol object on the
+    /// fly.
+    pub fn output_image_description(&self, output: &Output) -> Option<ImageDescription> {
+        output
+            .user_data()
+            .get::<ColorManagementOutputData>()
+            .and_then(|data| data.inner.lock().unwrap().description.clone())
+            .or_else(|| {
+                output
+                    .preferred_image_description()
+                    .map(|description| self.image_description_from_render_description(description))
+            })
+    }
+
+    /// Set the preferred image description advertised for `surface`.
+    ///
+    /// Emits `preferred_changed` to every live
+    /// `wp_color_management_surface_feedback_v1` attached to this surface.
+    pub fn set_preferred_image_description(&self, surface: &WlSurface, description: ImageDescription) {
+        let (id, instances) = compositor::with_states(surface, |states| {
+            let data = states
+                .data_map
+                .get_or_insert_threadsafe(ColorManagementSurfaceData::default);
+            let mut inner = data.inner.lock().unwrap();
+            inner.preferred = Some(description.clone());
+            let live: Vec<_> = inner
+                .feedback_instances
+                .iter()
+                .filter(|r| r.is_alive())
+                .cloned()
+                .collect();
+            (description.id(), live)
+        });
+        // `preferred_changed` is u32; v2 adds `preferred_changed2` for the
+        // full 64-bit id. At v1 we truncate — this matches the deprecated-v2
+        // wire event semantics.
+        let trunc = id as u32;
+        for feedback in instances {
+            feedback.preferred_changed(trunc);
+        }
+    }
+
+    /// Returns the preferred image description currently advertised for
+    /// `surface`, if any.
+    pub fn preferred_image_description(&self, surface: &WlSurface) -> Option<ImageDescription> {
+        compositor::with_states(surface, |states| {
+            states
+                .data_map
+                .get::<ColorManagementSurfaceData>()
+                .and_then(|data| data.inner.lock().unwrap().preferred.clone())
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers for dispatch
+// ---------------------------------------------------------------------------
+
+impl ColorManagementSurfaceUserData {
+    fn new(surface: &WlSurface) -> Self {
+        Self(surface.downgrade())
+    }
+
+    fn surface(&self) -> Option<WlSurface> {
+        self.0.upgrade().ok()
+    }
+}
+
+impl ColorManagementSurfaceFeedbackUserData {
+    fn new(surface: &WlSurface) -> Self {
+        Self(surface.downgrade())
+    }
+
+    fn surface(&self) -> Option<WlSurface> {
+        self.0.upgrade().ok()
+    }
+}
+
+impl ColorManagementOutputUserData {
+    fn new(output: &Output) -> Self {
+        Self(output.downgrade())
+    }
+
+    fn output(&self) -> Option<Output> {
+        self.0.upgrade()
+    }
+}
+
+impl ColorManagementState {
+    /// Emit the queued `wp_image_description_info_v1` events.
+    ///
+    /// Call once per event-loop iteration, next to `flush_clients`.
+    ///
+    /// The events cannot be sent from the `get_information` handler that
+    /// creates the object: `wp_image_description_info_v1.done` is a
+    /// *destructor* event, and the backend destroys the resource the moment it
+    /// is sent — freeing the user-data allocation that the same backend writes
+    /// the new object's data into once the handler returns. Sending it inline
+    /// is a use-after-free (SIGSEGV in `resource_dispatcher`). Queueing the
+    /// object and emitting after the callback has returned avoids that.
+    ///
+    /// A compositor that never calls this leaves clients waiting forever for
+    /// the information they asked for.
+    pub fn flush_pending_info(&self) {
+        let pending = std::mem::take(&mut self.inner.lock().unwrap().pending_info);
+        for (info, description) in pending {
+            if !info.is_alive() {
+                continue;
+            }
+            dispatch::emit_description_info(&info, &description);
+            // Destructor event: destroys `info`. Safe here — we are no longer
+            // inside the request callback that created it.
+            info.done();
+        }
+    }
+}
+
+/// Drop hook on the interned description table.
+///
+/// Called by the dispatch layer when the last `wp_image_description_v1`
+/// referencing a description is destroyed. Visible for internal tests.
+pub(crate) fn drop_description(state: &ColorManagementState, desc: &Arc<ImageDescriptionInternal>) {
+    state.inner.lock().unwrap().forget(desc);
+}

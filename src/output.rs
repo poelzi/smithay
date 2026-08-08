@@ -226,6 +226,13 @@ pub(crate) struct Inner {
     pub(crate) current_mode: Option<Mode>,
     pub(crate) preferred_mode: Option<Mode>,
 
+    /// Preferred image description advertised for this output.
+    ///
+    /// Typically derived from EDID (CTA-861 HDR Static Metadata Data Block +
+    /// Colorimetry Data Block) by the compositor at plug-in time. `None`
+    /// means no preference — most clients should treat that as sRGB.
+    pub(crate) preferred_image_description: Option<crate::utils::color::ImageDescription>,
+
     // used by the wayland::output module.
     #[cfg(feature = "wayland_frontend")]
     pub(crate) instances: Vec<wayland_server::Weak<WlOutput>>,
@@ -276,6 +283,7 @@ impl Output {
                 modes: Vec::new(),
                 current_mode: None,
                 preferred_mode: None,
+                preferred_image_description: None,
                 #[cfg(feature = "wayland_frontend")]
                 xdg_output: None,
                 #[cfg(feature = "wayland_frontend")]
@@ -315,6 +323,30 @@ impl Output {
     /// Returns the preferred mode of the output
     pub fn preferred_mode(&self) -> Option<Mode> {
         self.inner.0.lock().unwrap().preferred_mode
+    }
+
+    /// Returns the preferred image description of the output, if one has been
+    /// set by the compositor (typically via EDID-derived metadata).
+    pub fn preferred_image_description(&self) -> Option<crate::utils::color::ImageDescription> {
+        self.inner.0.lock().unwrap().preferred_image_description
+    }
+
+    /// Set the preferred image description of the output.
+    ///
+    /// `wp_color_management_v1` output queries fall back to this value when no
+    /// explicit protocol-side description was set through
+    /// [`ColorManagementState::set_output_image_description`][crate::wayland::color_management::ColorManagementState::set_output_image_description].
+    ///
+    /// Compositors usually derive this from the connector's EDID (CTA-861 HDR
+    /// Static Metadata Data Block + Colorimetry Data Block) at hotplug time.
+    /// If you also need `image_description_changed` notifications for already
+    /// bound `wp_color_management_output_v1` objects, call the color-management
+    /// state setter as well.
+    pub fn set_preferred_image_description(
+        &self,
+        description: Option<crate::utils::color::ImageDescription>,
+    ) {
+        self.inner.0.lock().unwrap().preferred_image_description = description;
     }
 
     /// Returns the currently advertised transformation of the output

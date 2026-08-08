@@ -50,6 +50,8 @@
 pub mod alpha_modifier;
 pub mod background_effect;
 pub mod buffer;
+pub mod color_management;
+pub mod color_representation;
 pub mod commit_timing;
 pub mod compositor;
 pub mod content_type;
