@@ -35,3 +35,55 @@ pub fn for_connector(device: &impl ControlDevice, connector: connector::Handle) 
 
     Info::parse_edid(&data).ok()
 }
+
+/// What a sink reports it can do with HDR, read from its EDID.
+///
+/// From the CTA-861 HDR Static Metadata Data Block and Colorimetry Data Block.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HdrCapability {
+    /// Sink accepts the SMPTE ST 2084 (PQ) EOTF.
+    pub pq: bool,
+    /// Sink accepts the Hybrid Log-Gamma EOTF.
+    pub hlg: bool,
+    /// Sink accepts a BT.2020 RGB signal colorimetry.
+    pub bt2020_rgb: bool,
+    /// Desired content luminance range in cd/m², as `(min, max)`, when advertised.
+    pub luminance: Option<(f32, f32)>,
+}
+
+impl HdrCapability {
+    /// Whether the sink can be driven as HDR10: PQ plus BT.2020 RGB.
+    pub fn supports_hdr10(&self) -> bool {
+        self.pq && self.bt2020_rgb
+    }
+}
+
+/// Read the sink's HDR capability from its EDID.
+///
+/// Returns `None` when the connector exposes no usable EDID. Note this goes through the DRM
+/// connector property rather than `/sys/class/drm/*/edid`, which the NVIDIA driver never
+/// populates.
+pub fn hdr_capability(
+    device: &impl ControlDevice,
+    connector: connector::Handle,
+) -> Option<HdrCapability> {
+    let info = for_connector(device, connector)?;
+    Some(hdr_capability_from_info(&info))
+}
+
+/// [`HdrCapability`] from an already-parsed [`Info`].
+pub fn hdr_capability_from_info(info: &Info) -> HdrCapability {
+    let hdr = info.hdr_static_metadata();
+    let colorimetry = info.supported_signal_colorimetry();
+
+    // A zero max is "not advertised" rather than a real limit.
+    let luminance = (hdr.desired_content_max_luminance > 0.0)
+        .then_some((hdr.desired_content_min_luminance, hdr.desired_content_max_luminance));
+
+    HdrCapability {
+        pq: hdr.pq,
+        hlg: hdr.hlg,
+        bt2020_rgb: colorimetry.bt2020_rgb,
+        luminance,
+    }
+}

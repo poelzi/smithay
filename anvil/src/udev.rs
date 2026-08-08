@@ -993,14 +993,23 @@ impl AnvilState<UdevData> {
             output.change_current_state(Some(wl_mode), None, None, Some(position));
             self.space.map_output(&output, position);
 
-            // Phase 5: if the operator has set `ANVIL_HDR=1`, advertise an
-            // HDR10 preferred image description on this output. Without real
-            // EDID parsing we can't check whether the connector actually
-            // supports HDR, so this is strictly opt-in for testing with
-            // vk_hdr_layer / vkcube. Compositors shipping this for real
-            // should gate on CTA-861 HDR Static Metadata from the connector
-            // EDID; see anvil/HDR-TESTING.md.
-            let hdr_description = if std::env::var_os("ANVIL_HDR").is_some() {
+            // Drive HDR when the sink says it can take it. `ANVIL_HDR=1` forces it on for
+            // panels that under-report, `ANVIL_HDR=0` forces it off.
+            let hdr_capability =
+                smithay_drm_extras::display_info::hdr_capability(drm_device, connector.handle());
+            let want_hdr = match std::env::var("ANVIL_HDR").ok().as_deref() {
+                Some("0") => false,
+                Some(_) => true,
+                None => hdr_capability.is_some_and(|c| c.supports_hdr10()),
+            };
+            info!(
+                connector = ?connector.interface(),
+                ?hdr_capability,
+                want_hdr,
+                "HDR capability"
+            );
+
+            let hdr_description = if want_hdr {
                 let hdr = smithay::utils::color::ImageDescription::HDR10;
                 output.set_preferred_image_description(Some(hdr));
                 self.color_management_state.set_output_image_description(&output, {
