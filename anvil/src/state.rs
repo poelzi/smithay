@@ -771,6 +771,11 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
                 ColorFeature::Parametric,
                 ColorFeature::SetMasteringDisplayPrimaries,
                 ColorFeature::ExtendedTargetVolume,
+                // Implemented in smithay's dispatch but previously unadvertised, so no
+                // client could reach them.
+                ColorFeature::SetTfPower,
+                ColorFeature::SetPrimaries,
+                ColorFeature::SetLuminances,
             ],
             [ColorTf::Gamma22, ColorTf::St2084Pq],
             [ColorPrimaries::Srgb, ColorPrimaries::Bt2020],

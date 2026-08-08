@@ -2980,11 +2980,21 @@ impl GlesFrame<'_, '_> {
         // cheap `Arc::clone` of the eager variants; non-identity keys
         // lazy-compile on first use and cache thereafter.
         let texture_color = *tex.0.color.read().unwrap();
+        // External-OES samplers already convert YUV to RGB in the driver, so applying the
+        // YCbCr matrix again would convert twice.
+        let (color_encoding, color_range) = if tex.0.is_external {
+            (
+                crate::utils::color::ColorEncoding::Rgb,
+                crate::utils::color::ColorRange::Full,
+            )
+        } else {
+            (texture_color.color_encoding, texture_color.color_range)
+        };
         let color_key = crate::backend::renderer::gles::shaders::color::ColorVariantKey::derive(
             &texture_color.image_description,
             &self.output_image_description,
-            texture_color.color_encoding,
-            texture_color.color_range,
+            color_encoding,
+            color_range,
         );
         let luminance_scale =
             crate::backend::renderer::gles::shaders::color::ColorVariantKey::luminance_scale(
