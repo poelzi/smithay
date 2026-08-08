@@ -148,3 +148,10 @@ harness = false
 [profile.release-with-debug]
 inherits = "release"
 debug = true
+
+[profile.release]
+# Line tables in release builds. Costs nothing at runtime and no optimisation,
+# but without it every core dump stops at the frame that caught the fault —
+# which is how three separate crashes here all symbolised to the same opaque
+# `resource_dispatcher` and told us nothing about which handler was at fault.
+debug = 1

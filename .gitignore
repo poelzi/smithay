@@ -4,3 +4,8 @@ Cargo.lock
 .vscode
 .vagga
 /wlcs
+# Local cargo overrides (linker wrappers, sccache, ...) are machine-specific
+# and must not be committed — the nix devShell provides a working toolchain.
+/.cargo
+# `nix build` output symlink into /nix/store
+/result
