@@ -115,6 +115,109 @@ box minus the surface's frame extents.
 
 ### Additions
 
+- The staging `wp_color_management_v1` and `wp_color_representation_v1` protocols
+  are now available in `smithay::wayland::color_management` and
+  `smithay::wayland::color_representation`. This lands the protocol plumbing
+  only: clients can attach image descriptions and color representation
+  metadata to surfaces, but the built-in renderers and DRM backend still treat
+  everything as sRGB. The end-to-end HDR rendering pipeline (renderer color
+  transforms, KMS `HDR_OUTPUT_METADATA` / `Colorspace` / `max bpc`, anvil demo)
+  is staged in follow-up PRs per the HDR roadmap.
+- New `smithay::utils::color` module with renderer-agnostic color primitives:
+  `Primaries` (sRGB/BT.709/BT.2020/DCI-P3/Display-P3/Adobe RGB constants +
+  chromaticity conversion matrices), `TransferFunction` (sRGB / gamma22 /
+  gamma28 / linear / ST 2084 PQ / HLG / BT.1886 / arbitrary power, with CPU
+  `to_linear`/`from_linear` reference implementations), `Luminance`,
+  `MasteringDisplay`, `ImageDescription` (with `SRGB` and `HDR10` constants),
+  `ColorTransform` (reference-counted, pointer-identity for shader caching),
+  `ColorEncoding` and `ColorRange` (mirroring KMS). Re-exported from
+  `smithay::backend::renderer::color` for convenient renderer-side access.
+- `Texture`, `Frame`, and `Element` traits gained additive, default-impl'd
+  methods `image_description`, `color_encoding`, `color_range` (plus
+  `Frame::set_output_image_description` / `output_image_description`). Existing
+  implementors compile unchanged; the new methods default to sRGB / RGB /
+  full range. `WaylandSurfaceRenderElement` now pulls the real values from
+  the cached color-management and color-representation surface state and
+  forwards them to the renderer. ICC and Windows-scRGB image descriptions
+  currently degrade to sRGB because Phase 4+ renderer support hasn't landed.
+- New `smithay::backend::drm::color` module for KMS HDR property plumbing:
+  `HdrOutputMetadata` (packed kernel ABI struct for `HDR_OUTPUT_METADATA`
+  blobs, built from an `ImageDescription` including mastering display
+  primaries + luminance + max_cll/fall), `HdrMetadataBlob` (owned property
+  blob handle, destroys the kernel blob on drop), `DrmColorspace` (named
+  values of the connector `Colorspace` property with `from_image_description`
+  that maps BT.2020+PQ/HLG to `BT2020_RGB` and BT.2020 SDR to `BT2020_YCC`
+  à la sway/wlroots), `recommended_max_bpc` (10 for HDR / wide-gamut, 8 for
+  sRGB), plus `plane_color_encoding_name` / `plane_color_range_name` helpers
+  for plane `COLOR_ENCODING` / `COLOR_RANGE`. All unit-tested.
+- `DrmSurface` gained non-committing property-probe helpers:
+  `connector_supports_hdr_output_metadata`, `connector_colorspace_values`
+  (returns the accepted string-enum names, convertible with
+  `DrmColorspace::from_name`), `connector_max_bpc_range`,
+  `plane_supports_color_encoding`, `plane_supports_color_range`. All return
+  sensible defaults on legacy surfaces.
+- `Output::preferred_image_description` / `set_preferred_image_description`
+  expose the compositor's per-output preferred `ImageDescription` (typically
+  derived from EDID at hotplug time). The `color_management_v1` output-side
+  handler and Phase 5 anvil demo will consume this.
+- Note: this phase delivers the builders and probes; compositors can already
+  feed the resulting blob into an `AtomicModeReq` themselves. Auto-committing
+  HDR properties from `DrmCompositor` is a follow-up in a later phase.
+- New `smithay::backend::renderer::gles::shaders::color` module shipping the
+  GLES color-pipeline building blocks: GLSL snippets for transfer-function
+  EOTF/OETF (sRGB, Gamma22, PQ, HLG, Linear), linear-light RGB primary
+  conversion (`COLOR_PRIMARY_IDENTITY`, `SRGB_TO_BT2020`, `BT2020_TO_SRGB`),
+  and YCbCr matrices (BT.601/709/2020) plus range expansion. Accessible as
+  `&'static str` for Phase 4b's variant cache, and as row-major `[[f32;3];3]`
+  Rust constants for CPU-side math. A unit test checks the hard-coded
+  matrices against `Primaries::conversion_matrix` so the two stay in lockstep.
+- `GlesTexture` now carries `ImageDescription` / `ColorEncoding` / `ColorRange`
+  and forwards them via the `Texture` trait. `GlesTexture::set_color_metadata`
+  lets callers attach non-sRGB values when the texture is still uniquely owned.
+- `GlesFrame` stores an output image description, `Frame::set_output_image_description`
+  and `Frame::output_image_description` are no longer stubs.
+- `GlesFrame::render_texture_from_to` now **actually performs color
+  conversion** via a runtime shader-variant cache. Each unique
+  `ColorVariantKey` (TF × TF × primary × YCbCr × range) gets three
+  lazily-compiled fragment shader programs (default / `NO_ALPHA` /
+  `EXTERNAL`) with the appropriate `#define` preamble and the color helper
+  snippets injected. Identity keys (sRGB→sRGB, full range, RGB) are served
+  from the eagerly-compiled programs — zero allocation, zero GL state
+  change compared to pre-Phase-4 behavior. The frame also uploads the
+  `color_luminance_scale` uniform between source and destination reference
+  whites per BT.2408. The old Phase 4a `tracing::warn!` that signaled the
+  deferred path is removed; the pipeline now converts.
+- `texture.frag` gained `#define` knobs `COLOR_CONVERT`,
+  `SRC_TF_{SRGB|GAMMA22|PQ|HLG}`, `DST_TF_{…}`,
+  `PRIMARY_{SRGB_TO_BT2020|BT2020_TO_SRGB}`,
+  `YCBCR_{BT601|BT709|BT2020}`, `RANGE_LIMITED`, plus a
+  `//_COLOR_HELPERS_` placeholder. Identity (no defines set) is the
+  unchanged pre-Phase-4 shader body, so existing sRGB workflows are
+  byte-for-byte unaffected.
+- New public type
+  `smithay::backend::renderer::gles::shaders::color::ColorVariantKey` with
+  `derive(src, dst, encoding, range)`, `is_identity`, `defines`, and
+  `luminance_scale` helpers. The key deliberately omits luminance from the
+  hash — the scale is a per-draw uniform, so all HDR↔SDR reference-white
+  combinations share one compiled variant.
+- `Texture` trait gained a `set_color_metadata` default-no-op method.
+  Backends that track color metadata override it; today `GlesTexture` does.
+  This lets generic `RenderElement` code (`WaylandSurfaceRenderElement::draw`)
+  push the element's snapshotted image description / encoding / range to
+  the texture right before `render_texture_from_to` — so the Phase 4b
+  shader-variant dispatch fires automatically without the element needing a
+  backend-specific import.
+- `GlesTexture::set_color_metadata` now takes `&self` (interior mutability
+  via a `RwLock`) instead of `&mut self`. This is a no-break API widening —
+  callers that held `&mut` still work — and is what makes the
+  per-draw propagation path viable even when the texture is shared by
+  the renderer's dmabuf cache.
+- anvil: `ANVIL_HDR=1` env var opts outputs into an HDR10 preferred image
+  description (BT.2020 + PQ + 0.005–10000 cd/m² + 203 cd/m² reference).
+  The surface → texture → shader path is fully wired end-to-end; the last
+  remaining gap is `Frame::set_output_image_description` inside
+  `DrmCompositor::render_frame`, which is a focused follow-up documented
+  in `anvil/HDR-TESTING.md` along with the full end-to-end test recipe.
 - ExtBackgroundEffect protocol is now available in `smithay::wayland::background_effect` module.
 
 `crate::input::dnd` was introduced to enable implementation of Drag&Drop operations on custom types.
