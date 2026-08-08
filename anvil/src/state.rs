@@ -35,8 +35,17 @@ use smithay::{
     output::Output,
     reexports::{
         calloop::{Interest, LoopHandle, Mode, PostAction, generic::Generic},
-        wayland_protocols::xdg::decoration::{
-            self as xdg_decoration, zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
+        wayland_protocols::{
+            wp::color_management::v1::server::wp_color_manager_v1::{
+                Feature as ColorFeature, Primaries as ColorPrimaries, RenderIntent,
+                TransferFunction as ColorTf,
+            },
+            wp::color_representation::v1::server::wp_color_representation_surface_v1::{
+                AlphaMode, Coefficients, Range as ColorRange,
+            },
+            xdg::decoration::{
+                self as xdg_decoration, zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
+            },
         },
         wayland_server::{
             Client, Display, DisplayHandle, Resource,
@@ -46,6 +55,8 @@ use smithay::{
     },
     utils::{Clock, Logical, Monotonic, Point, Rectangle, Serial, Time},
     wayland::{
+        color_management::{ColorManagementHandler, ColorManagementState},
+        color_representation::{ColorRepresentationHandler, ColorRepresentationState},
         commit_timing::{CommitTimerBarrierStateUserData, CommitTimingManagerState},
         compositor::{CompositorClientState, CompositorHandler, CompositorState, get_parent, with_states},
         dmabuf::DmabufFeedback,
@@ -163,6 +174,8 @@ pub struct AnvilState<BackendData: Backend + 'static> {
     pub image_capture_source_state: ImageCaptureSourceState,
     pub output_capture_source_state: OutputCaptureSourceState,
     pub image_copy_capture_state: ImageCopyCaptureState,
+    pub color_management_state: ColorManagementState,
+    pub color_representation_state: ColorRepresentationState,
 
     pub dnd_icon: Option<DndIcon>,
 
@@ -485,6 +498,35 @@ impl<BackendData: Backend> XdgDecorationHandler for AnvilState<BackendData> {
     }
 }
 
+impl<BackendData: Backend> AnvilState<BackendData> {
+    fn preferred_output_for_surface(&self, surface: &WlSurface) -> Option<Output> {
+        #[allow(clippy::redundant_clone)]
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+
+        with_states(surface, |states| {
+            surface_primary_scanout_output(surface, states)
+                .or_else(|| {
+                    if root != surface.clone() {
+                        with_states(&root, |states| {
+                            surface_primary_scanout_output(&root, states).or_else(|| {
+                                self.window_for_surface(&root).and_then(|window| {
+                                    self.space.outputs_for_element(&window).first().cloned()
+                                })
+                            })
+                        })
+                    } else {
+                        self.window_for_surface(&root)
+                            .and_then(|window| self.space.outputs_for_element(&window).first().cloned())
+                    }
+                })
+                .or_else(|| self.space.outputs().next().cloned())
+        })
+    }
+}
+
 impl<BackendData: Backend> FractionalScaleHandler for AnvilState<BackendData> {
     fn new_fractional_scale(
         &mut self,
@@ -501,35 +543,41 @@ impl<BackendData: Backend> FractionalScaleHandler for AnvilState<BackendData> {
         // If all the above tests do not lead to a output we just use the first output
         // of the space (which in case of anvil will also be the output a toplevel will
         // initially be placed on)
-        #[allow(clippy::redundant_clone)]
-        let mut root = surface.clone();
-        while let Some(parent) = get_parent(&root) {
-            root = parent;
-        }
-
         with_states(&surface, |states| {
-            let primary_scanout_output = surface_primary_scanout_output(&surface, states)
-                .or_else(|| {
-                    if root != surface {
-                        with_states(&root, |states| {
-                            surface_primary_scanout_output(&root, states).or_else(|| {
-                                self.window_for_surface(&root).and_then(|window| {
-                                    self.space.outputs_for_element(&window).first().cloned()
-                                })
-                            })
-                        })
-                    } else {
-                        self.window_for_surface(&root)
-                            .and_then(|window| self.space.outputs_for_element(&window).first().cloned())
-                    }
-                })
-                .or_else(|| self.space.outputs().next().cloned());
-            if let Some(output) = primary_scanout_output {
+            if let Some(output) = self.preferred_output_for_surface(&surface) {
                 with_fractional_scale(states, |fractional_scale| {
                     fractional_scale.set_preferred_scale(output.current_scale().fractional_scale());
                 });
             }
         });
+    }
+}
+
+impl<BackendData: Backend + 'static> ColorManagementHandler for AnvilState<BackendData> {
+    fn color_management_state(&mut self) -> &mut ColorManagementState {
+        &mut self.color_management_state
+    }
+
+    fn preferred_image_description(
+        &mut self,
+        surface: &WlSurface,
+    ) -> Option<smithay::wayland::color_management::ImageDescription> {
+        self.color_management_state
+            .preferred_image_description(surface)
+            .or_else(|| {
+                self.preferred_output_for_surface(surface)
+                    .and_then(|output| output.preferred_image_description())
+                    .map(|description| {
+                        self.color_management_state
+                            .image_description_from_render_description(description)
+                    })
+            })
+    }
+}
+
+impl<BackendData: Backend + 'static> ColorRepresentationHandler for AnvilState<BackendData> {
+    fn color_representation_state(&mut self) -> &mut ColorRepresentationState {
+        &mut self.color_representation_state
     }
 }
 
@@ -710,6 +758,31 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
         let output_capture_source_state = OutputCaptureSourceState::new::<Self>(&dh);
         let image_copy_capture_state = ImageCopyCaptureState::new::<Self>(&dh);
 
+        // Color management + representation for the staged HDR stack.
+        // Surface metadata now flows through the GLES texture path, while the
+        // final output-frame description is still threaded separately through
+        // the DRM compositor in the later follow-up.
+        let color_management_state = ColorManagementState::new::<Self>(
+            &dh,
+            [RenderIntent::Perceptual],
+            [
+                ColorFeature::Parametric,
+                ColorFeature::SetMasteringDisplayPrimaries,
+                ColorFeature::ExtendedTargetVolume,
+            ],
+            [ColorTf::Gamma22, ColorTf::St2084Pq],
+            [ColorPrimaries::Srgb, ColorPrimaries::Bt2020],
+        );
+        let color_representation_state = ColorRepresentationState::new::<Self>(
+            &dh,
+            [AlphaMode::PremultipliedElectrical, AlphaMode::Straight],
+            [
+                (Coefficients::Identity, ColorRange::Full),
+                (Coefficients::Bt709, ColorRange::Limited),
+                (Coefficients::Bt2020, ColorRange::Limited),
+            ],
+        );
+
         // init input
         let seat_name = backend_data.seat_name();
         let mut seat = seat_state.new_wl_seat(&dh, seat_name.clone());
@@ -756,6 +829,8 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
             image_capture_source_state,
             output_capture_source_state,
             image_copy_capture_state,
+            color_management_state,
+            color_representation_state,
             dnd_icon: None,
             suppressed_keys: Vec::new(),
             cursor_status: CursorImageStatus::default_named(),

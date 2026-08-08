@@ -541,6 +541,11 @@ pub fn run_udev() {
         } else {
             state.space.refresh();
             state.popups.cleanup();
+            // Emit any queued wp_image_description_info_v1 events. They cannot
+            // be sent from the request handler that creates the object, because
+            // `done` is a destructor event and would free the object's user
+            // data before the backend finishes initialising it.
+            state.color_management_state.flush_pending_info();
             display_handle.flush_clients().unwrap();
         }
     }
@@ -651,6 +656,10 @@ struct SurfaceData {
     dmabuf_feedback: Option<SurfaceDmabufFeedback>,
     last_presentation_time: Option<Time<Monotonic>>,
     vblank_throttle_timer: Option<RegistrationToken>,
+    hdr_pattern: Option<crate::hdr_pattern::HdrPattern>,
+    /// Colour space currently committed on this output's connector, so the
+    /// Super+H toggle only re-commits when it actually changes.
+    hdr_applied: bool,
 }
 
 impl Drop for SurfaceData {
@@ -989,6 +998,46 @@ impl AnvilState<UdevData> {
             output.change_current_state(Some(wl_mode), None, None, Some(position));
             self.space.map_output(&output, position);
 
+            // Phase 5: if the operator has set `ANVIL_HDR=1`, advertise an
+            // HDR10 preferred image description on this output. Without real
+            // EDID parsing we can't check whether the connector actually
+            // supports HDR, so this is strictly opt-in for testing with
+            // vk_hdr_layer / vkcube. Compositors shipping this for real
+            // should gate on CTA-861 HDR Static Metadata from the connector
+            // EDID; see anvil/HDR-TESTING.md.
+            let hdr_description = if std::env::var_os("ANVIL_HDR").is_some() {
+                let hdr = smithay::utils::color::ImageDescription::HDR10;
+                output.set_preferred_image_description(Some(hdr));
+                self.color_management_state.set_output_image_description(&output, {
+                    // Build a protocol-facing ImageDescription from the
+                    // renderer-facing one so clients can observe the same
+                    // primaries / TF combination.
+                    use smithay::wayland::color_management::{
+                        ImageDescriptionParametric, Luminances, PrimariesSelection,
+                        TransferFunctionSelection,
+                    };
+                    use smithay::reexports::wayland_protocols::wp::color_management::v1::server::wp_color_manager_v1::{
+                        Primaries as NamedPrimaries, TransferFunction as NamedTf,
+                    };
+                    self.color_management_state.build_parametric(ImageDescriptionParametric {
+                        primaries: PrimariesSelection::Named(NamedPrimaries::Bt2020),
+                        transfer_function: TransferFunctionSelection::Named(NamedTf::St2084Pq),
+                        luminances: Some(Luminances {
+                            min_lum_scaled: 50,  // 0.005 cd/m² * 10000
+                            max_lum: 10000,
+                            reference_lum: 203,
+                        }),
+                        mastering_display_primaries: None,
+                        mastering_luminance: None,
+                        max_cll: None,
+                        max_fall: None,
+                    })
+                });
+                Some(hdr)
+            } else {
+                None
+            };
+
             output.user_data().insert_if_missing(|| UdevOutputId {
                 crtc,
                 device_id: node,
@@ -1048,6 +1097,32 @@ impl AnvilState<UdevData> {
             let dmabuf_feedback = drm_output.with_compositor(|compositor| {
                 compositor.set_debug_flags(self.backend_data.debug_flags);
 
+                // Drive the output in HDR: commit the connector's Colorspace /
+                // HDR_OUTPUT_METADATA and tell the renderer to convert into the
+                // same space. Failure is non-fatal — the output simply stays
+                // SDR rather than taking the whole surface down with it.
+                if let Some(hdr) = hdr_description {
+                    match compositor.set_output_image_description(Some(hdr)) {
+                        Ok(applied) if applied.is_empty() => {
+                            warn!(
+                                "ANVIL_HDR set but connector exposes no HDR properties; \
+                                 rendering HDR into an SDR sink"
+                            );
+                        }
+                        Ok(applied) => {
+                            info!(
+                                colorspace = ?applied.colorspace,
+                                max_bpc = ?applied.max_bpc,
+                                hdr_metadata = applied.hdr_metadata,
+                                "HDR output enabled"
+                            );
+                        }
+                        Err(err) => {
+                            warn!("Failed to enable HDR on connector, staying SDR: {}", err);
+                        }
+                    }
+                }
+
                 get_surface_dmabuf_feedback(
                     self.backend_data.primary_gpu,
                     device.render_node,
@@ -1072,6 +1147,11 @@ impl AnvilState<UdevData> {
                 dmabuf_feedback,
                 last_presentation_time: None,
                 vblank_throttle_timer: None,
+                hdr_pattern: {
+                    crate::hdr_pattern::init();
+                    Some(Default::default())
+                },
+                hdr_applied: hdr_description.is_some(),
             };
 
             device.surfaces.insert(crtc, surface);
@@ -1574,6 +1654,32 @@ fn render_surface<'a>(
     let output_geometry = space.output_geometry(output).unwrap();
     let scale = Scale::from(output.current_scale().fractional_scale());
 
+    // Apply the Super+H toggle. Cheap to check every frame, and only touches
+    // KMS when the state actually differs.
+    let want_hdr = crate::hdr_pattern::hdr_enabled();
+    if want_hdr != surface.hdr_applied {
+        let desc = want_hdr.then_some(smithay::utils::color::ImageDescription::HDR10);
+        let result = surface
+            .drm_output
+            .with_compositor(|compositor| compositor.set_output_image_description(desc));
+        match result {
+            Ok(applied) => {
+                info!(
+                    hdr = want_hdr,
+                    colorspace = ?applied.colorspace,
+                    hdr_metadata = applied.hdr_metadata,
+                    "output colour space switched"
+                );
+                surface.hdr_applied = want_hdr;
+            }
+            Err(err) => {
+                warn!("failed to switch output colour space: {}", err);
+                // Don't retry every frame if the driver refuses.
+                surface.hdr_applied = want_hdr;
+            }
+        }
+    }
+
     let mut custom_elements: Vec<CustomRenderElements<_>> = Vec::new();
 
     if output_geometry.to_f64().contains(pointer_location) {
@@ -1646,8 +1752,21 @@ fn render_surface<'a>(
         custom_elements.push(CustomRenderElements::Fps(element.clone()));
     }
 
-    let (elements, clear_color) =
+    let (mut elements, clear_color) =
         output_elements(output, space, custom_elements, renderer, show_window_preview);
+
+    // Behind everything else: the elements list is front-to-back, so appending
+    // puts the test pattern underneath any windows rather than hiding them.
+    if let Some(pattern) = surface.hdr_pattern.as_mut() {
+        let size = output
+            .current_mode()
+            .map(|m| m.size.to_logical(1))
+            .unwrap_or_default();
+        let scale = output.current_scale().fractional_scale();
+        elements.extend(pattern.elements(size, scale).into_iter().map(|e| {
+            OutputRenderElements::Custom(CustomRenderElements::HdrPattern(e))
+        }));
+    }
 
     let frame_mode = if surface.disable_direct_scanout {
         FrameFlags::empty()

@@ -68,6 +68,14 @@ impl<BackendData: Backend> AnvilState<BackendData> {
         match action {
             KeyAction::None => (),
 
+            KeyAction::ToggleHdr => {
+                let on = crate::hdr_pattern::toggle_hdr();
+                info!("output colour space: {}", if on { "HDR (BT.2020 + PQ)" } else { "SDR (sRGB)" });
+            }
+            KeyAction::CycleHdrPattern(back) => {
+                let pattern = crate::hdr_pattern::cycle(back);
+                info!("HDR test pattern: {}", pattern.name());
+            }
             KeyAction::Quit => {
                 info!("Quitting.");
                 self.running.store(false, Ordering::SeqCst);
@@ -622,7 +630,9 @@ impl<BackendData: Backend> AnvilState<BackendData> {
                     | KeyAction::Quit
                     | KeyAction::Run(_)
                     | KeyAction::TogglePreview
-                    | KeyAction::ToggleDecorations => self.process_common_key_action(action),
+                    | KeyAction::ToggleDecorations
+                    | KeyAction::CycleHdrPattern(_)
+                    | KeyAction::ToggleHdr => self.process_common_key_action(action),
 
                     _ => tracing::warn!(
                         ?action,
@@ -844,9 +854,14 @@ impl AnvilState<UdevData> {
                     | KeyAction::Quit
                     | KeyAction::Run(_)
                     | KeyAction::TogglePreview
-                    | KeyAction::ToggleDecorations => self.process_common_key_action(action),
+                    | KeyAction::ToggleDecorations
+                    | KeyAction::CycleHdrPattern(_)
+                    | KeyAction::ToggleHdr => self.process_common_key_action(action),
 
-                    _ => unreachable!(),
+                    // Not fatal: a keybinding that isn't routed here is a bug,
+                    // but panicking would take down the whole compositor and
+                    // the user's session with it.
+                    other => tracing::warn!(?other, "unhandled key action"),
                 },
             },
             InputEvent::PointerMotion { event, .. } => self.on_pointer_move::<B>(dh, event),
@@ -1351,6 +1366,10 @@ impl AnvilState<UdevData> {
 enum KeyAction {
     /// Quit the compositor
     Quit,
+    /// Cycle the HDR test pattern (forwards, or backwards with shift)
+    CycleHdrPattern(bool),
+    /// Toggle the output between HDR and SDR
+    ToggleHdr,
     /// Trigger a vt-switch
     VtSwitch(i32),
     /// run a command
@@ -1378,6 +1397,12 @@ fn process_keyboard_shortcut(modifiers: ModifiersState, keysym: Keysym) -> Optio
         Some(KeyAction::VtSwitch(
             (keysym.raw() - xkb::KEY_XF86Switch_VT_1 + 1) as i32,
         ))
+    } else if modifiers.logo && (keysym == Keysym::h || keysym == Keysym::H) {
+        // logo + h toggles the output colour space
+        Some(KeyAction::ToggleHdr)
+    } else if modifiers.logo && (keysym == Keysym::p || keysym == Keysym::P) {
+        // logo + p cycles HDR test patterns, logo + shift + p goes back
+        Some(KeyAction::CycleHdrPattern(modifiers.shift))
     } else if modifiers.logo && keysym == Keysym::Return {
         // run terminal
         Some(KeyAction::Run("weston-terminal".into()))
