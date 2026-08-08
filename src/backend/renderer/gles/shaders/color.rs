@@ -346,15 +346,43 @@ impl ColorVariantKey {
         }
     }
 
-    /// Compute the luminance scale multiplier for a given source/destination
-    /// description pair (`src.reference / dst.reference`, or `1.0` when either
-    /// has no luminance data).
+    /// Luminance scale between a source and destination description.
+    ///
+    /// The two families of transfer function do not share a scale: PQ and HLG are absolute
+    /// (signal 1.0 means 10000 / 1000 cd/m²) while the SDR curves are relative to reference
+    /// white. Converting between them therefore has to go through absolute luminance, not
+    /// just a ratio of reference whites.
+    ///
+    /// Taking sRGB (reference 203 cd/m²) to HDR10 as the example: the old
+    /// `src.reference / dst.reference` gave 1.0, which `color_oetf_pq` then encoded as
+    /// 10000 cd/m² — white roughly fifty times too bright. Normalising by PQ's own peak
+    /// instead yields 203/10000, which encodes back to 203 cd/m² and preserves luminance.
     pub fn luminance_scale(
         src: &crate::utils::color::ImageDescription,
         dst: &crate::utils::color::ImageDescription,
     ) -> f32 {
+        // cd/m² that a signal value of 1.0 represents for this description.
+        fn full_scale_nits(
+            desc: &crate::utils::color::ImageDescription,
+            reference: f32,
+        ) -> f32 {
+            match desc.transfer_function {
+                crate::utils::color::TransferFunction::St2084Pq => 10_000.0,
+                crate::utils::color::TransferFunction::Hlg => 1_000.0,
+                _ => reference,
+            }
+        }
+
         match (src.luminance, dst.luminance) {
-            (Some(s), Some(d)) if d.reference > 0.0 => s.reference / d.reference,
+            (Some(s), Some(d)) => {
+                let src_nits = full_scale_nits(src, s.reference);
+                let dst_nits = full_scale_nits(dst, d.reference);
+                if dst_nits > 0.0 && src_nits > 0.0 {
+                    src_nits / dst_nits
+                } else {
+                    1.0
+                }
+            }
             _ => 1.0,
         }
     }
@@ -620,8 +648,14 @@ mod tests {
     fn luminance_scale_matches_reference_ratio() {
         use crate::utils::color::ImageDescription;
         let scale = ColorVariantKey::luminance_scale(&ImageDescription::SRGB, &ImageDescription::HDR10);
-        // sRGB reference 80 / HDR10 reference 203 ≈ 0.394.
-        assert!((scale - (80.0 / 203.0)).abs() < 1e-4);
+        // PQ is absolute, so the destination normalises by its own 10000 cd/m² peak, not by
+        // its reference white. The previous `80/203` here encoded the bug: it drove sRGB
+        // white to ~3940 cd/m² instead of leaving it at its own reference.
+        let src_ref = ImageDescription::SRGB
+            .luminance
+            .expect("sRGB has luminance")
+            .reference;
+        assert!((scale - (src_ref / 10_000.0)).abs() < 1e-6);
         // Identity case returns 1.0.
         let one = ColorVariantKey::luminance_scale(&ImageDescription::SRGB, &ImageDescription::SRGB);
         assert_eq!(one, 1.0);
@@ -653,5 +687,31 @@ mod tests {
             assert!(TRANSFER_GLSL.contains(&format!("color_eotf_{fn_stem}")));
             assert!(TRANSFER_GLSL.contains(&format!("color_oetf_{fn_stem}")));
         }
+    }
+
+    #[test]
+    fn luminance_scale_crosses_absolute_and_relative_domains() {
+        use crate::utils::color::ImageDescription;
+
+        let srgb = ImageDescription::SRGB;
+        let hdr = ImageDescription::HDR10;
+
+        // Same domain: a plain ratio of reference whites.
+        assert!((ColorVariantKey::luminance_scale(&srgb, &srgb) - 1.0).abs() < 1e-6);
+
+        // SDR -> PQ. The signal must land back on the source's own reference white in
+        // absolute terms, i.e. scale * 10000 == src reference.
+        let scale = ColorVariantKey::luminance_scale(&srgb, &hdr);
+        let src_ref = srgb.luminance.expect("sRGB has luminance").reference;
+        assert!(
+            (scale * 10_000.0 - src_ref).abs() < 1.0,
+            "sRGB white should stay at {src_ref} cd/m², got {}",
+            scale * 10_000.0
+        );
+        assert!(scale < 1.0, "must scale down into PQ's absolute range, got {scale}");
+
+        // PQ -> SDR is the inverse.
+        let back = ColorVariantKey::luminance_scale(&hdr, &srgb);
+        assert!((scale * back - 1.0).abs() < 1e-3, "round trip drifted: {scale} * {back}");
     }
 }
