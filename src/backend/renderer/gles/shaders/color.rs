@@ -48,15 +48,21 @@ pub const PRIMARIES_GLSL: &str = include_str!("color/primaries.glsl");
 /// `COLOR_YCBCR_BT601`, `COLOR_YCBCR_BT709`, `COLOR_YCBCR_BT2020`.
 pub const YCBCR_GLSL: &str = include_str!("color/ycbcr.glsl");
 
+/// ITU-R BT.2390 EETF, applied to the PQ-encoded signal after the destination OETF.
+pub const TONEMAP_GLSL: &str = include_str!("color/tonemap.glsl");
+
 /// All color-helper GLSL concatenated (transfer + primaries + YCbCr), in
 /// the order they should be prepended to a fragment shader.
 pub fn all_color_helpers_glsl() -> String {
-    let mut s = String::with_capacity(TRANSFER_GLSL.len() + PRIMARIES_GLSL.len() + YCBCR_GLSL.len());
+    let mut s = String::with_capacity(
+        TRANSFER_GLSL.len() + PRIMARIES_GLSL.len() + YCBCR_GLSL.len() + TONEMAP_GLSL.len(),
+    );
     s.push_str(TRANSFER_GLSL);
     s.push('\n');
     s.push_str(PRIMARIES_GLSL);
     s.push('\n');
     s.push_str(YCBCR_GLSL);
+    s.push_str(TONEMAP_GLSL);
     s
 }
 
@@ -279,6 +285,9 @@ pub struct ColorVariantKey {
     /// Force the color-convert shader path even when transfer / YCbCr / range
     /// are otherwise identity, because the draw still needs luminance scaling.
     pub force_color_convert: bool,
+    /// Content is mastered brighter than the destination display, so the BT.2390 roll-off
+    /// is compiled in. The luminances themselves ride as a uniform, like the scale does.
+    pub tone_map: bool,
 }
 
 impl ColorVariantKey {
@@ -290,6 +299,7 @@ impl ColorVariantKey {
         ycbcr: YcbcrKind::None,
         range: crate::utils::color::ColorRange::Full,
         force_color_convert: false,
+        tone_map: false,
     };
 
     /// `true` when no color-conversion work is required — the shader pipeline
@@ -302,6 +312,7 @@ impl ColorVariantKey {
                 ycbcr: YcbcrKind::None,
                 range: crate::utils::color::ColorRange::Full,
                 force_color_convert: false,
+                tone_map: false,
                 src_tf,
                 dst_tf,
             } if src_tf == dst_tf
@@ -331,6 +342,7 @@ impl ColorVariantKey {
             PrimaryConvert::from_primaries(&src_description.primaries, &dst_description.primaries);
         let ycbcr = YcbcrKind::from_color_encoding(encoding);
         let luminance_scale = Self::luminance_scale(src_description, dst_description);
+        let tone_map = Self::tone_map_params(src_description, dst_description).is_some();
 
         ColorVariantKey {
             src_tf,
@@ -338,6 +350,7 @@ impl ColorVariantKey {
             primary_convert,
             ycbcr,
             range,
+            tone_map,
             force_color_convert: primary_convert == PrimaryConvert::Identity
                 && ycbcr == YcbcrKind::None
                 && matches!(range, crate::utils::color::ColorRange::Full)
@@ -387,6 +400,36 @@ impl ColorVariantKey {
         }
     }
 
+    /// PQ-encoded `(source peak, display peak, display black)` for the BT.2390 roll-off,
+    /// or `None` when the content already fits the display and no curve is needed.
+    ///
+    /// The source peak is the content's mastering display maximum, falling back to
+    /// `max_cll`; the destination is the display's own luminance range.
+    pub fn tone_map_params(
+        src: &crate::utils::color::ImageDescription,
+        dst: &crate::utils::color::ImageDescription,
+    ) -> Option<[f32; 3]> {
+        use crate::utils::color::TransferFunction;
+
+        // The curve is defined on a PQ signal, so it only applies to a PQ destination.
+        if dst.transfer_function != TransferFunction::St2084Pq {
+            return None;
+        }
+
+        let src_peak = src
+            .mastering_display
+            .map(|m| m.luminance.max)
+            .or(src.max_cll)
+            .filter(|v| *v > 0.0)?;
+        let dst_lum = dst.luminance?;
+        if dst_lum.max <= 0.0 || src_peak <= dst_lum.max {
+            return None;
+        }
+
+        let pq = |nits: f32| TransferFunction::St2084Pq.from_linear((nits / 10_000.0).clamp(0.0, 1.0));
+        Some([pq(src_peak), pq(dst_lum.max), pq(dst_lum.min)])
+    }
+
     /// The set of `#define` names that should be prepended to the fragment
     /// shader for this key. Empty for an identity key.
     pub fn defines(self) -> Vec<&'static str> {
@@ -409,6 +452,9 @@ impl ColorVariantKey {
         }
         if matches!(self.range, crate::utils::color::ColorRange::Limited) {
             out.push("RANGE_LIMITED");
+        }
+        if self.tone_map {
+            out.push("TONE_MAP");
         }
         out
     }
@@ -522,6 +568,7 @@ mod tests {
             ycbcr: YcbcrKind::None,
             range: crate::utils::color::ColorRange::Full,
             force_color_convert: false,
+            tone_map: false,
         };
         let defines = key.defines();
         assert!(defines.contains(&"COLOR_CONVERT"));
@@ -540,6 +587,7 @@ mod tests {
             ycbcr: YcbcrKind::Bt709,
             range: crate::utils::color::ColorRange::Limited,
             force_color_convert: false,
+            tone_map: false,
         };
         let defines = key.defines();
         assert!(defines.contains(&"COLOR_CONVERT"));
@@ -713,5 +761,37 @@ mod tests {
         // PQ -> SDR is the inverse.
         let back = ColorVariantKey::luminance_scale(&hdr, &srgb);
         assert!((scale * back - 1.0).abs() < 1e-3, "round trip drifted: {scale} * {back}");
+    }
+
+    #[test]
+    fn tone_map_engages_only_when_content_exceeds_the_display() {
+        use crate::utils::color::{ImageDescription, Luminance, MasteringDisplay};
+
+        let mut dst = ImageDescription::HDR10;
+        dst.luminance = Some(Luminance { min: 0.005, max: 1000.0, reference: 203.0 });
+
+        // Content mastered inside the display's range: no curve.
+        let mut inside = ImageDescription::HDR10;
+        inside.max_cll = Some(600.0);
+        assert!(ColorVariantKey::tone_map_params(&inside, &dst).is_none());
+
+        // Content mastered brighter: curve engages, and the parameters are ordered
+        // black < display peak < content peak in the PQ domain.
+        let mut brighter = ImageDescription::HDR10;
+        brighter.max_cll = Some(4000.0);
+        let p = ColorVariantKey::tone_map_params(&brighter, &dst).expect("should tone map");
+        assert!(p[2] < p[1] && p[1] < p[0], "expected black < display < content, got {p:?}");
+
+        // The mastering display maximum wins over max_cll when both are present.
+        let mut mastered = brighter;
+        mastered.mastering_display = Some(MasteringDisplay {
+            primaries: mastered.primaries,
+            luminance: Luminance { min: 0.005, max: 10_000.0, reference: 203.0 },
+        });
+        let q = ColorVariantKey::tone_map_params(&mastered, &dst).expect("should tone map");
+        assert!(q[0] > p[0], "mastering peak should take precedence");
+
+        // An SDR destination never gets the PQ curve.
+        assert!(ColorVariantKey::tone_map_params(&brighter, &ImageDescription::SRGB).is_none());
     }
 }

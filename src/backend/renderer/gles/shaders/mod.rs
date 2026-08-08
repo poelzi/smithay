@@ -358,6 +358,7 @@ void main() {}
             ycbcr: YcbcrKind::None,
             range: crate::utils::color::ColorRange::Full,
             force_color_convert: false,
+            tone_map: false,
         };
         let defines = key.defines();
         let out = build_tex_shader_source(TEMPLATE, &defines);

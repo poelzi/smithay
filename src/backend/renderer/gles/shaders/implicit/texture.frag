@@ -22,6 +22,9 @@ uniform float tint;
 
 #if defined(COLOR_CONVERT)
 uniform float color_luminance_scale;
+#if defined(TONE_MAP)
+uniform vec3 color_tonemap;
+#endif
 //_COLOR_HELPERS_
 #endif
 
@@ -83,6 +86,12 @@ void main() {
         color.rgb = color_oetf_pq(color.rgb);
     #elif defined(DST_TF_HLG)
         color.rgb = color_oetf_hlg(color.rgb);
+    #endif
+
+    #if defined(TONE_MAP)
+        // Roll content mastered above the display's peak back into range instead of
+        // letting it clip. Operates on the encoded signal, per BT.2390.
+        color.rgb = color_tonemap_bt2390(color.rgb, color_tonemap);
     #endif
 #endif  // COLOR_CONVERT
 

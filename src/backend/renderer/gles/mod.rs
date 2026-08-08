@@ -2996,6 +2996,10 @@ impl GlesFrame<'_, '_> {
             color_encoding,
             color_range,
         );
+        let tone_map_params = crate::backend::renderer::gles::shaders::color::ColorVariantKey::tone_map_params(
+            &texture_color.image_description,
+            &self.output_image_description,
+        );
         let luminance_scale =
             crate::backend::renderer::gles::shaders::color::ColorVariantKey::luminance_scale(
                 &texture_color.image_description,
@@ -3067,6 +3071,15 @@ impl GlesFrame<'_, '_> {
             );
             if luminance_scale_loc != -1 {
                 gl.Uniform1f(luminance_scale_loc, luminance_scale);
+            }
+            if let Some(params) = tone_map_params {
+                let tonemap_loc = gl.GetUniformLocation(
+                    program.program,
+                    c"color_tonemap".as_ptr() as *const ffi::types::GLchar,
+                );
+                if tonemap_loc != -1 {
+                    gl.Uniform3f(tonemap_loc, params[0], params[1], params[2]);
+                }
             }
             let primary_matrix_loc = gl.GetUniformLocation(
                 program.program,
