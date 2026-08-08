@@ -180,6 +180,7 @@ impl State {
         self.connectors.clear();
         self.active = false;
         self.vrr = false;
+        self.color = ColorState::default();
     }
 }
 
@@ -197,6 +198,8 @@ pub struct AtomicDrmSurface {
     /// references the blob by id, so dropping it while a commit still points at
     /// it would leave a dangling property.
     color_blob: Mutex<Option<HdrMetadataBlob>>,
+    /// The metadata behind `color_blob`, kept so the blob can be re-created after a reset.
+    color_metadata: Mutex<Option<HdrOutputMetadata>>,
     pub(super) span: tracing::Span,
 }
 
@@ -268,6 +271,7 @@ impl AtomicDrmSurface {
             state: RwLock::new(state),
             pending: RwLock::new(pending),
             color_blob: Mutex::new(None),
+            color_metadata: Mutex::new(None),
             span,
         };
 
@@ -910,8 +914,11 @@ impl AtomicDrmSurface {
         // Force the next commit to actually run even if nothing else changed.
         current.color = ColorState::default();
 
-        // Hold the blob until a later call replaces it.
+        // Hold the blob until a later call replaces it, plus the metadata it came from so
+        // `reset_state` can rebuild it.
         *self.color_blob.lock().unwrap() = blob;
+        *self.color_metadata.lock().unwrap() =
+            desc.map(HdrOutputMetadata::from_image_description);
         debug!(?applied, "staged HDR connector properties");
 
         Ok(applied)
@@ -1338,6 +1345,26 @@ impl AtomicDrmSurface {
         let old_blob = std::mem::replace(&mut pending.blob, blob);
         let _ = self.fd.destroy_property_blob(old_blob.into());
 
+        // Same reasoning for the HDR metadata blob: if the mode blob can be lost across
+        // suspend/resume so can this one, and `pending.color` would then keep committing a
+        // dangling blob id.
+        let metadata = self.color_metadata.lock().unwrap().clone();
+        if let Some(metadata) = metadata {
+            match HdrMetadataBlob::new(self.fd.device_fd(), &metadata) {
+                Ok(blob) => {
+                    if let property::Value::Blob(id) = blob.property_value() {
+                        pending.color.hdr_metadata = Some(id);
+                    }
+                    *self.color_blob.lock().unwrap() = Some(blob);
+                }
+                Err(err) => {
+                    warn!("Failed to re-create HDR metadata blob after reset: {}", err);
+                    pending.color.hdr_metadata = None;
+                    *self.color_blob.lock().unwrap() = None;
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -1495,14 +1522,22 @@ impl<'a> AtomicRequest<'a> {
 
 
     fn set_connector_color(&mut self, conn: connector::Handle, color: ColorState) {
+        // Only insert properties this connector actually has: `build()` resolves every
+        // name and fails on an unknown one, so inserting blindly made mixed-connector
+        // (clone-mode) commits fail in debug builds while release silently skipped them.
+        let supported = |name: &'static str| self.mapping.conn_prop_handle(conn, name).is_ok();
+        let colorspace = color.colorspace.filter(|_| supported("Colorspace"));
+        let hdr_metadata = color.hdr_metadata.filter(|_| supported("HDR_OUTPUT_METADATA"));
+        let max_bpc = color.max_bpc.filter(|_| supported("max bpc"));
+
         let connector_props = self.connector_props.entry(conn).or_default();
-        if let Some(value) = color.colorspace {
+        if let Some(value) = colorspace {
             connector_props.insert("Colorspace", property::Value::Unknown(value));
         }
-        if let Some(value) = color.hdr_metadata {
+        if let Some(value) = hdr_metadata {
             connector_props.insert("HDR_OUTPUT_METADATA", property::Value::Blob(value));
         }
-        if let Some(value) = color.max_bpc {
+        if let Some(value) = max_bpc {
             connector_props.insert("max bpc", property::Value::UnsignedRange(value));
         }
     }
@@ -1731,6 +1766,16 @@ impl<'a> AtomicRequest<'a> {
             conn,
             self.mapping.conn_prop_handle(conn, "CRTC_ID")?,
             property::Value::CRTC(None),
+        );
+        // Hand the sink back in SDR. Without this a surface-only teardown leaves the
+        // monitor in HDR for whoever takes DRM master next.
+        self.set_connector_color(
+            conn,
+            ColorState {
+                colorspace: Some(0),
+                hdr_metadata: Some(0),
+                max_bpc: None,
+            },
         );
         Ok(())
     }
