@@ -215,9 +215,18 @@ static NEXT_DESCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_description_id() -> u64 {
     // Spec: "Compositors must not recycle image description id numbers."
-    // `fetch_add` is monotonically increasing and 64 bits is far more than
-    // any process will ever exhaust.
-    NEXT_DESCRIPTION_ID.fetch_add(1, Ordering::Relaxed)
+    //
+    // Kept inside u32 even though the counter is 64-bit: protocol version 1 carries the id
+    // as a u32 (`ready`, `preferred_changed`), so a value above 2^32 would alias on the wire
+    // and two distinct descriptions would look identical to a client. Version 2's `ready2`
+    // widens this; until we bind v2, saturating is the honest failure — an id that stops
+    // advancing is detectable, a silently aliased one is not.
+    let id = NEXT_DESCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
+    if id > u32::MAX as u64 {
+        warn!("image description ids exhausted the v1 u32 range; identities may collide");
+        return u32::MAX as u64;
+    }
+    id
 }
 
 /// A reference-counted, immutable image description.
@@ -806,7 +815,7 @@ pub struct ColorManagementSurfaceFeedbackUserData(WlWeak<WlSurface>);
 
 /// Output-side user data attached to a `wp_color_management_output_v1`.
 #[derive(Debug)]
-pub struct ColorManagementOutputUserData(crate::output::WeakOutput);
+pub struct ColorManagementOutputUserData(Option<crate::output::WeakOutput>);
 
 /// User data for a `wp_image_description_v1` object that is backed by a known
 /// description and allows `get_information`.
@@ -1049,11 +1058,17 @@ impl ColorManagementSurfaceFeedbackUserData {
 
 impl ColorManagementOutputUserData {
     fn new(output: &Output) -> Self {
-        Self(output.downgrade())
+        Self(Some(output.downgrade()))
+    }
+
+    /// Data for an object whose `wl_output` had no [`Output`]; `output()` yields `None`, so
+    /// requests degrade exactly as they do for a destroyed output.
+    fn inert() -> Self {
+        Self(None)
     }
 
     fn output(&self) -> Option<Output> {
-        self.0.upgrade()
+        self.0.as_ref()?.upgrade()
     }
 }
 

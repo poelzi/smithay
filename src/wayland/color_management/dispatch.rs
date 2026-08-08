@@ -84,10 +84,10 @@ where
             wp_color_manager_v1::Request::Destroy => {}
             wp_color_manager_v1::Request::GetOutput { id, output } => {
                 let Some(output) = Output::from_resource(&output) else {
-                    manager.post_error(
-                        wp_color_manager_v1::Error::UnsupportedFeature,
-                        "wl_output has no associated Output in this compositor",
-                    );
+                    // Not a protocol error: the spec defines no error for an unmapped
+                    // wl_output. Give the client an inert object rather than killing it.
+                    warn!("wp_color_manager_v1.get_output on a wl_output with no Output");
+                    data_init.init(id, ColorManagementOutputUserData::inert());
                     return;
                 };
 
@@ -994,10 +994,17 @@ pub(super) fn emit_description_info(info: &WpImageDescriptionInfoV1, description
                 info.target_max_fall(fall);
             }
         }
-        ImageDescriptionContents::Icc { .. } => {
-            // Phase 1 does not advertise ICC support; this branch is
-            // unreachable via the regular flow, but be defensive.
-            error!("ImageDescriptionInfo: ICC profiles not implemented");
+        ImageDescriptionContents::Icc { data } => {
+            // Reachable: `ColorManagementState::build_icc` is public, and descriptions
+            // installed on an output get `allow_info: true`. The spec requires
+            // `icc_file`; emitting nothing but `done` is a protocol violation.
+            match icc_file_fd(data) {
+                Some((file, len)) => {
+                    use std::os::fd::AsFd;
+                    info.icc_file(file.as_fd(), len)
+                }
+                None => error!("ImageDescriptionInfo: could not expose ICC profile as an fd"),
+            }
         }
         ImageDescriptionContents::WindowsScrgb => {
             error!("ImageDescriptionInfo: Windows-scRGB info emission not implemented");
@@ -1013,4 +1020,18 @@ fn read_icc_file(fd: std::os::fd::OwnedFd, offset: u32, length: u32) -> Result<V
     let mut buf = vec![0u8; length as usize];
     file.read_exact(&mut buf)?;
     Ok(buf)
+}
+
+/// Materialise ICC bytes as a file descriptor for `wp_image_description_info_v1.icc_file`.
+///
+/// The client mmaps this MAP_PRIVATE, so a plain temp file is sufficient; it is unlinked
+/// immediately and only the fd is handed over.
+fn icc_file_fd(data: &[u8]) -> Option<(std::fs::File, u32)> {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let len = u32::try_from(data.len()).ok()?;
+    let mut file = tempfile::tempfile().ok()?;
+    file.write_all(data).ok()?;
+    file.seek(SeekFrom::Start(0)).ok()?;
+    Some((file, len))
 }
