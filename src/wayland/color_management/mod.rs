@@ -114,10 +114,12 @@ mod tests;
 
 /// Version of the color-management-v1 protocol that smithay currently binds.
 ///
-/// Phase 1 advertises version 1. Version 2 features (`ready2`,
-/// `preferred_changed2`, `wp_image_description_reference_v1`) are
-/// intentionally deferred.
-pub const COLOR_MANAGER_VERSION: u32 = 1;
+/// Version 2 is bound: `ready2` and `preferred_changed2` carry the full 64-bit image
+/// description id, which version 1 truncates to 32 bits.
+///
+/// `wp_image_description_reference_v1` is not produced — nothing in smithay hands a client a
+/// reference — so `get_image_description` is rejected rather than implemented.
+pub const COLOR_MANAGER_VERSION: u32 = 2;
 
 /// Delegate type for the `wp_color_manager_v1` global and its child objects.
 ///
@@ -216,11 +218,10 @@ static NEXT_DESCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
 fn next_description_id() -> u64 {
     // Spec: "Compositors must not recycle image description id numbers."
     //
-    // Kept inside u32 even though the counter is 64-bit: protocol version 1 carries the id
-    // as a u32 (`ready`, `preferred_changed`), so a value above 2^32 would alias on the wire
-    // and two distinct descriptions would look identical to a client. Version 2's `ready2`
-    // widens this; until we bind v2, saturating is the honest failure — an id that stops
-    // advancing is detectable, a silently aliased one is not.
+    // Kept inside u32: a version-1 client receives the id through `ready` /
+    // `preferred_changed`, which are u32, so a larger value would alias and two distinct
+    // descriptions would look identical to it. Version 2 clients get the full width via
+    // `ready2`, but the global still serves v1 clients.
     let id = NEXT_DESCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
     if id > u32::MAX as u64 {
         warn!("image description ids exhausted the v1 u32 range; identities may collide");
@@ -1011,12 +1012,8 @@ impl ColorManagementState {
                 .collect();
             (description.id(), live)
         });
-        // `preferred_changed` is u32; v2 adds `preferred_changed2` for the
-        // full 64-bit id. At v1 we truncate — this matches the deprecated-v2
-        // wire event semantics.
-        let trunc = id as u32;
         for feedback in instances {
-            feedback.preferred_changed(trunc);
+            dispatch::send_preferred_changed(&feedback, id);
         }
     }
 

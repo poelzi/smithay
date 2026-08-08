@@ -128,7 +128,7 @@ where
                 // client can create as many as it likes.
                 let instance = data_init.init(id, ColorManagementSurfaceFeedbackUserData::new(&surface));
                 if let Some(description) = state.preferred_image_description(&surface) {
-                    instance.preferred_changed(description.id() as u32);
+                    send_preferred_changed(&instance, description.id());
                 }
                 compositor::with_states(&surface, |states| {
                     let data = states
@@ -179,6 +179,15 @@ where
             // wayland-backend panic ("did not provide any object data") while the client is
             // alive, which lets any client abort the compositor. Posting the error kills the
             // client, and the backend then accepts the missing object data.
+            // Version 2. We never hand out a `wp_image_description_reference_v1`, so a
+            // client cannot hold one — but the request carries a `new_id`, and an
+            // unhandled one panics the backend, so it needs an explicit arm.
+            wp_color_manager_v1::Request::GetImageDescription { .. } => {
+                manager.post_error(
+                    wp_color_manager_v1::Error::UnsupportedFeature,
+                    "image description references are not supported",
+                );
+            }
             wp_color_manager_v1::Request::CreateWindowsScrgb { .. } => {
                 manager.post_error(
                     wp_color_manager_v1::Error::UnsupportedFeature,
@@ -236,7 +245,7 @@ where
                                 allow_info: true,
                             },
                         );
-                        instance.ready(id as u32);
+                        send_ready(&instance, id);
                     }
                     None => {
                         // Spec: compositor must always have an image description
@@ -435,7 +444,7 @@ where
                         allow_info: true,
                     },
                 );
-                instance.ready(id as u32);
+                send_ready(&instance, id);
             }
             _ => {}
         }
@@ -659,7 +668,7 @@ where
                         allow_info: false,
                     },
                 );
-                instance.ready(id as u32);
+                send_ready(&instance, id);
             }
             _ => {}
         }
@@ -915,7 +924,7 @@ where
                         allow_info: false,
                     },
                 );
-                instance.ready(id as u32);
+                send_ready(&instance, id);
             }
             _ => {}
         }
@@ -1034,4 +1043,26 @@ fn icc_file_fd(data: &[u8]) -> Option<(std::fs::File, u32)> {
     file.write_all(data).ok()?;
     file.seek(SeekFrom::Start(0)).ok()?;
     Some((file, len))
+}
+
+/// Send `ready`, using the version-2 form when the client bound it.
+///
+/// Version 1 carries the id as a u32 and version 2 widens it to u64. Selecting on the
+/// resource's own version keeps both correct, so binding v2 later needs no changes here.
+pub(super) fn send_ready(resource: &WpImageDescriptionV1, id: u64) {
+    if resource.version() >= 2 {
+        // The wire splits the 64-bit id into two u32s rather than carrying a u64.
+        resource.ready2((id >> 32) as u32, id as u32);
+    } else {
+        resource.ready(id as u32);
+    }
+}
+
+/// Send `preferred_changed`, using the version-2 form when the client bound it.
+pub(super) fn send_preferred_changed(resource: &WpColorManagementSurfaceFeedbackV1, id: u64) {
+    if resource.version() >= 2 {
+        resource.preferred_changed2((id >> 32) as u32, id as u32);
+    } else {
+        resource.preferred_changed(id as u32);
+    }
 }
