@@ -157,7 +157,7 @@ use crate::{
             format::{get_opaque, has_alpha},
             gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags, GbmDevice},
         },
-        drm::{DrmError, PlaneDamageClips, plane_has_property},
+        drm::{AppliedColorProperties, DrmError, PlaneDamageClips, plane_has_property},
         renderer::{
             Bind, Color32F, DebugFlags, Renderer, RendererSuper, Texture, buffer_y_inverted,
             damage::{Error as OutputDamageTrackerError, OutputDamageTracker},
@@ -170,7 +170,10 @@ use crate::{
         },
     },
     output::OutputModeSource,
-    utils::{Buffer as BufferCoords, DevPath, Physical, Point, Rectangle, Scale, Size, Transform},
+    utils::{
+        Buffer as BufferCoords, DevPath, Physical, Point, Rectangle, Scale, Size, Transform,
+        color::ImageDescription,
+    },
     wayland::{shm, single_pixel_buffer},
 };
 
@@ -2764,6 +2767,38 @@ where
     /// Returns a reference to the underlying drm surface
     pub fn surface(&self) -> &DrmSurface {
         &self.surface
+    }
+
+    /// Put this output into the color space described by `desc`, or back to SDR
+    /// with `None`.
+    ///
+    /// This is the one call that keeps the two halves of HDR output in sync:
+    ///
+    /// 1. it commits `Colorspace` / `HDR_OUTPUT_METADATA` / `max bpc` on the
+    ///    connector, so the sink is told how to interpret the signal, and
+    /// 2. it hands the same description to the damage tracker, so the renderer
+    ///    converts elements *into* that space instead of assuming sRGB.
+    ///
+    /// Doing only (1) produces a display in HDR mode fed sRGB-encoded pixels —
+    /// typically washed out. Doing only (2) produces PQ-encoded pixels the sink
+    /// interprets as sRGB — typically very dark.
+    ///
+    /// The returned [`AppliedColorProperties`] reports which connector
+    /// properties the driver accepted; it can be empty (for instance on a
+    /// legacy surface) while the renderer half still applies. Because a modeset
+    /// or a resume resets connector properties, call this again afterwards.
+    pub fn set_output_image_description(
+        &mut self,
+        desc: Option<ImageDescription>,
+    ) -> Result<AppliedColorProperties, DrmError> {
+        let applied = self.surface.set_connector_color_properties(desc.as_ref())?;
+        self.damage_tracker.set_output_image_description(desc);
+        Ok(applied)
+    }
+
+    /// The [`ImageDescription`] this output is currently rendering for, if any.
+    pub fn output_image_description(&self) -> Option<ImageDescription> {
+        self.damage_tracker.output_image_description()
     }
 
     /// Get the format of the underlying swapchain

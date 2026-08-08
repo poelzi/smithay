@@ -17,8 +17,10 @@ use super::{
     plane_type,
 };
 use crate::utils::DevPath;
+use crate::utils::color::ImageDescription;
 use crate::utils::{Buffer, Physical, Point, Rectangle, Transform};
 use atomic::AtomicDrmSurface;
+pub use atomic::AppliedColorProperties;
 use legacy::LegacyDrmSurface;
 
 /// An open crtc + plane combination that can be used for scan-out
@@ -324,6 +326,82 @@ impl DrmSurface {
     pub fn vrr_enabled(&self) -> bool {
         match &*self.internal {
             DrmSurfaceInternal::Atomic(surf) => surf.vrr_enabled(),
+            DrmSurfaceInternal::Legacy(_) => false,
+        }
+    }
+
+    /// Returns whether the given connector advertises the
+    /// `HDR_OUTPUT_METADATA` property (Linux 5.14+ on AMD, 5.15+ on Intel
+    /// Gen11+). Always `false` on legacy surfaces.
+    pub fn connector_supports_hdr_output_metadata(&self, conn: connector::Handle) -> bool {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.connector_supports_hdr_output_metadata(conn),
+            DrmSurfaceInternal::Legacy(_) => false,
+        }
+    }
+
+    /// Returns the list of colorspace names the given connector's `Colorspace`
+    /// property accepts, if the property is supported. Use
+    /// [`crate::backend::drm::color::DrmColorspace::from_name`] to turn each
+    /// name into a typed value.
+    ///
+    /// Always empty on legacy surfaces.
+    pub fn connector_colorspace_values(&self, conn: connector::Handle) -> Vec<String> {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.connector_colorspace_values(conn),
+            DrmSurfaceInternal::Legacy(_) => Vec::new(),
+        }
+    }
+
+    /// Returns `(min, max)` values accepted by the given connector's
+    /// `max bpc` property (Linux 4.20+). Always `None` on legacy surfaces.
+    pub fn connector_max_bpc_range(&self, conn: connector::Handle) -> Option<(u64, u64)> {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.connector_max_bpc_range(conn),
+            DrmSurfaceInternal::Legacy(_) => None,
+        }
+    }
+
+    /// Commit the HDR-related connector properties (`Colorspace`,
+    /// `HDR_OUTPUT_METADATA`, `max bpc`) derived from `desc`.
+    ///
+    /// Pass `None` to return the connector to its SDR defaults. Whatever the
+    /// driver exposes is applied; the returned [`AppliedColorProperties`]
+    /// reports what landed, and an empty result means the driver advertises
+    /// none of these properties.
+    ///
+    /// These properties are sticky across page flips but are reset by a modeset
+    /// or a resume, so re-apply after either.
+    ///
+    /// Returns [`Error::UnknownProperty`] style failures rather than panicking;
+    /// on legacy surfaces this is a no-op returning an empty result, since KMS
+    /// HDR requires atomic modesetting.
+    pub fn set_connector_color_properties(
+        &self,
+        desc: Option<&ImageDescription>,
+    ) -> Result<AppliedColorProperties, Error> {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.set_connector_color_properties(desc),
+            DrmSurfaceInternal::Legacy(_) => Ok(AppliedColorProperties::default()),
+        }
+    }
+
+    /// Returns whether this surface's primary plane exposes the
+    /// `COLOR_ENCODING` property (Linux 5.1+). Always `false` on legacy
+    /// surfaces.
+    pub fn plane_supports_color_encoding(&self) -> bool {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.plane_supports_color_encoding(),
+            DrmSurfaceInternal::Legacy(_) => false,
+        }
+    }
+
+    /// Returns whether this surface's primary plane exposes the
+    /// `COLOR_RANGE` property (Linux 5.1+). Always `false` on legacy
+    /// surfaces.
+    pub fn plane_supports_color_range(&self) -> bool {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.plane_supports_color_range(),
             DrmSurfaceInternal::Legacy(_) => false,
         }
     }

@@ -106,7 +106,10 @@ use tracing::{info_span, instrument, trace, warn};
 use crate::{
     backend::renderer::{Frame, element::RenderElementPresentationState},
     output::{Output, OutputModeSource, OutputNoMode},
-    utils::{Buffer as BufferCoords, Physical, Rectangle, Scale, Size, Transform, user_data::UserDataMap},
+    utils::{
+        Buffer as BufferCoords, Physical, Rectangle, Scale, Size, Transform, color::ImageDescription,
+        user_data::UserDataMap,
+    },
 };
 
 use super::{
@@ -201,6 +204,7 @@ pub struct OutputDamageTracker {
     element_damage_index: Vec<usize>,
     element_opaque_regions: Vec<Rectangle<i32, Physical>>,
     element_visible_area_workhouse: Vec<Rectangle<i32, Physical>>,
+    output_image_description: Option<ImageDescription>,
     span: tracing::Span,
 }
 
@@ -267,6 +271,7 @@ impl OutputDamageTracker {
             element_damage_index: Default::default(),
             element_opaque_regions: Default::default(),
             element_visible_area_workhouse: Default::default(),
+            output_image_description: None,
             span: info_span!("renderer_damage"),
         }
     }
@@ -287,6 +292,7 @@ impl OutputDamageTracker {
             element_damage_index: Default::default(),
             element_opaque_regions: Default::default(),
             element_visible_area_workhouse: Default::default(),
+            output_image_description: None,
             last_state: Default::default(),
             span: info_span!("renderer_damage", output = output.name()),
         }
@@ -309,6 +315,7 @@ impl OutputDamageTracker {
             opaque_regions_index: Default::default(),
             element_damage_index: Default::default(),
             element_visible_area_workhouse: Default::default(),
+            output_image_description: None,
             last_state: Default::default(),
         }
     }
@@ -316,6 +323,27 @@ impl OutputDamageTracker {
     /// Get the [`OutputModeSource`] of the [`OutputDamageTracker`]
     pub fn mode(&self) -> &OutputModeSource {
         &self.mode
+    }
+
+    /// Set the [`ImageDescription`] describing this output's scanout buffer.
+    ///
+    /// It is forwarded to every frame this tracker creates via
+    /// [`Frame::set_output_image_description`], so elements that carry their own
+    /// image description are converted *into* this color space. Leave it unset
+    /// (the default) and the renderer assumes an sRGB destination, which will
+    /// tone HDR content down toward SDR.
+    ///
+    /// Set this to the same description committed to the connector's
+    /// `HDR_OUTPUT_METADATA`, otherwise the shader and the sink disagree about
+    /// what the pixels mean.
+    pub fn set_output_image_description(&mut self, description: Option<ImageDescription>) {
+        self.output_image_description = description;
+    }
+
+    /// The [`ImageDescription`] currently assumed for this output's scanout
+    /// buffer, if any.
+    pub fn output_image_description(&self) -> Option<ImageDescription> {
+        self.output_image_description
     }
 
     /// Render this output with the provided [`Renderer`]
@@ -871,6 +899,13 @@ impl OutputDamageTracker {
             let mut element_damage = std::mem::take(&mut self.element_damage);
             let mut element_opaque_regions = std::mem::take(&mut self.element_opaque_regions);
             let mut frame = renderer.render(framebuffer, output_size, output_transform)?;
+
+            // Tell the renderer what the scanout buffer's color space is, so
+            // elements carrying their own image description get converted into
+            // it rather than being assumed to already be sRGB.
+            if let Some(description) = self.output_image_description {
+                frame.set_output_image_description(description);
+            }
 
             element_damage.clear();
             element_damage.extend_from_slice(&self.damage);

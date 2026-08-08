@@ -18,12 +18,14 @@ use std::sync::{
 };
 
 use crate::backend::drm::error::AccessError;
+use crate::utils::color::ImageDescription;
 use crate::utils::{Coordinate, Rectangle, Transform};
 use crate::{
     backend::{
         allocator::format::{get_bpp, get_depth},
         drm::{
             DrmDeviceFd,
+            color::{DrmColorspace, HdrMetadataBlob, HdrOutputMetadata, recommended_max_bpc},
             device::DrmDeviceInternal,
             device::atomic::{PropMapping, map_props},
             error::Error,
@@ -37,6 +39,20 @@ use tracing::{debug, info, info_span, instrument, trace, warn};
 
 use super::{PlaneConfig, PlaneState, VrrSupport};
 
+/// Raw values for the HDR-related connector properties.
+///
+/// Stored as already-resolved kernel values so building a request never has to
+/// re-query property metadata. `None` means "leave this property alone".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ColorState {
+    /// Raw enum value for `Colorspace`.
+    pub colorspace: Option<u64>,
+    /// Blob id for `HDR_OUTPUT_METADATA` (0 clears it).
+    pub hdr_metadata: Option<u64>,
+    /// Value for `max bpc`.
+    pub max_bpc: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct State {
     pub active: bool,
@@ -44,6 +60,7 @@ pub struct State {
     pub blob: property::Value<'static>,
     pub vrr: bool,
     pub connectors: HashSet<connector::Handle>,
+    pub color: ColorState,
 }
 
 impl PartialEq for State {
@@ -53,6 +70,7 @@ impl PartialEq for State {
             && self.mode == other.mode
             && self.vrr == other.vrr
             && self.connectors == other.connectors
+            && self.color == other.color
     }
 }
 
@@ -150,6 +168,9 @@ impl State {
             // If we don't know the VRR state, the driver doesn't support the property
             vrr: vrr.unwrap_or(false),
             connectors: current_connectors,
+            // Whatever the previous compositor left on the connector is not
+            // ours to claim; start neutral and only set what we are asked to.
+            color: Default::default(),
         })
     }
 
@@ -172,7 +193,33 @@ pub struct AtomicDrmSurface {
     prop_mapping: Arc<RwLock<PropMapping>>,
     state: RwLock<State>,
     pending: RwLock<State>,
+    /// Keeps the currently committed HDR metadata blob alive. The kernel
+    /// references the blob by id, so dropping it while a commit still points at
+    /// it would leave a dangling property.
+    color_blob: Mutex<Option<HdrMetadataBlob>>,
     pub(super) span: tracing::Span,
+}
+
+/// Which HDR-related connector properties [`AtomicDrmSurface::set_connector_color_properties`]
+/// actually managed to apply.
+///
+/// Drivers expose these inconsistently — NVIDIA never advertises `max bpc`, for
+/// example — so a partial result is normal rather than an error.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppliedColorProperties {
+    /// Value written to the connector's `Colorspace` property, if present.
+    pub colorspace: Option<&'static str>,
+    /// Value written to the connector's `max bpc` property, if present.
+    pub max_bpc: Option<u64>,
+    /// Whether `HDR_OUTPUT_METADATA` was committed.
+    pub hdr_metadata: bool,
+}
+
+impl AppliedColorProperties {
+    /// Whether nothing at all could be applied.
+    pub fn is_empty(&self) -> bool {
+        self.colorspace.is_none() && self.max_bpc.is_none() && !self.hdr_metadata
+    }
 }
 
 impl AtomicDrmSurface {
@@ -207,6 +254,7 @@ impl AtomicDrmSurface {
             blob,
             vrr: false,
             connectors: connectors.iter().copied().collect(),
+            color: Default::default(),
         };
 
         drop(_guard);
@@ -219,6 +267,7 @@ impl AtomicDrmSurface {
             prop_mapping,
             state: RwLock::new(state),
             pending: RwLock::new(pending),
+            color_blob: Mutex::new(None),
             span,
         };
 
@@ -362,6 +411,7 @@ impl AtomicDrmSurface {
                 self.crtc,
                 Some(pending.blob),
                 pending.vrr,
+                pending.color,
                 &connectors,
                 [],
                 [&plane_state],
@@ -421,6 +471,7 @@ impl AtomicDrmSurface {
             self.crtc,
             Some(pending.blob),
             pending.vrr,
+                pending.color,
             &connectors,
             [&conn],
             [&plane_state],
@@ -478,6 +529,7 @@ impl AtomicDrmSurface {
             self.crtc,
             Some(pending.blob),
             pending.vrr,
+                pending.color,
             &conns,
             removed,
             [&plane_state],
@@ -532,6 +584,7 @@ impl AtomicDrmSurface {
             self.crtc,
             Some(new_blob),
             pending.vrr,
+                pending.color,
             pending.connectors.iter(),
             [],
             [&plane_state],
@@ -619,6 +672,265 @@ impl AtomicDrmSurface {
         self.pending.read().unwrap().vrr
     }
 
+    /// Returns whether the given connector exposes the `HDR_OUTPUT_METADATA`
+    /// property (i.e. the kernel can submit HDR10 static metadata to the sink).
+    pub fn connector_supports_hdr_output_metadata(&self, conn: connector::Handle) -> bool {
+        self.prop_mapping
+            .read()
+            .unwrap()
+            .conn_prop_handle(conn, "HDR_OUTPUT_METADATA")
+            .is_ok()
+    }
+
+    /// Returns the list of colorspace names the given connector's `Colorspace`
+    /// property accepts. Empty if the property is not supported.
+    pub fn connector_colorspace_values(&self, conn: connector::Handle) -> Vec<String> {
+        let mapping = self.prop_mapping.read().unwrap();
+        let Ok(prop) = mapping.conn_prop_handle(conn, "Colorspace") else {
+            return Vec::new();
+        };
+        let Ok(info) = self.fd.get_property(prop) else {
+            return Vec::new();
+        };
+        match info.value_type() {
+            property::ValueType::Enum(values) => {
+                let (_, entries) = values.values();
+                entries
+                    .iter()
+                    .map(|entry| entry.name().to_string_lossy().into_owned())
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Returns `(min, max)` values accepted by the given connector's `max bpc`
+    /// property. Returns `None` if the property is not supported.
+    pub fn connector_max_bpc_range(&self, conn: connector::Handle) -> Option<(u64, u64)> {
+        let mapping = self.prop_mapping.read().unwrap();
+        let prop = mapping.conn_prop_handle(conn, "max bpc").ok()?;
+        let info = self.fd.get_property(prop).ok()?;
+        match info.value_type() {
+            property::ValueType::UnsignedRange(min, max) => Some((min, max)),
+            _ => None,
+        }
+    }
+
+    /// Returns whether this surface's primary plane exposes the
+    /// `COLOR_ENCODING` property.
+    pub fn plane_supports_color_encoding(&self) -> bool {
+        self.prop_mapping
+            .read()
+            .unwrap()
+            .plane_prop_handle(self.plane, "COLOR_ENCODING")
+            .is_ok()
+    }
+
+    /// Returns whether this surface's primary plane exposes the
+    /// `COLOR_RANGE` property.
+    pub fn plane_supports_color_range(&self) -> bool {
+        self.prop_mapping
+            .read()
+            .unwrap()
+            .plane_prop_handle(self.plane, "COLOR_RANGE")
+            .is_ok()
+    }
+
+    /// Stage the HDR-related connector properties derived from `desc`.
+    ///
+    /// Passing `None` returns the connector to its SDR defaults (`Colorspace` =
+    /// `Default`, no HDR metadata).
+    ///
+    /// The properties are validated with a test commit and then stored in the
+    /// surface's pending state, so they are applied by the next real commit
+    /// alongside the mode, connectors and plane configuration.
+    ///
+    /// They deliberately do *not* get a commit of their own: a request carrying
+    /// only connector properties cannot be validated against a CRTC that has no
+    /// mode or framebuffer yet, which is exactly the situation right after the
+    /// output is created. Riding along with the surface's own state also means
+    /// the properties survive the modesets that would otherwise reset them.
+    ///
+    /// Every property is optional: whatever the driver exposes gets set, and the
+    /// returned [`AppliedColorProperties`] reports what landed.
+    #[instrument(level = "debug", parent = &self.span, skip(self))]
+    pub fn set_connector_color_properties(
+        &self,
+        desc: Option<&ImageDescription>,
+    ) -> Result<AppliedColorProperties, Error> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(Error::DeviceInactive);
+        }
+
+        let mut current = self.state.write().unwrap();
+        let mut pending = self.pending.write().unwrap();
+        let prop_mapping = self.prop_mapping.read().unwrap();
+
+        let mut applied = AppliedColorProperties::default();
+        let mut color = ColorState::default();
+
+        // Build the blob first — if this fails there is nothing to stage.
+        let blob = match desc {
+            Some(desc) => {
+                let metadata = HdrOutputMetadata::from_image_description(desc);
+                Some(
+                    HdrMetadataBlob::new(self.fd.device_fd(), &metadata).map_err(|source| {
+                        Error::Access(AccessError {
+                            errmsg: "Failed to create HDR_OUTPUT_METADATA property blob",
+                            dev: self.fd.dev_path(),
+                            source,
+                        })
+                    })?,
+                )
+            }
+            None => None,
+        };
+
+        let colorspace = desc.map_or(DrmColorspace::Default, DrmColorspace::from_image_description);
+
+        for conn in pending.connectors.iter().copied() {
+            if let Ok(prop) = prop_mapping.conn_prop_handle(conn, "Colorspace")
+                && let Some(raw) = self.enum_value_by_name(prop, colorspace.name())
+            {
+                color.colorspace = Some(raw);
+                applied.colorspace = Some(colorspace.name());
+            }
+
+            if prop_mapping.conn_prop_handle(conn, "HDR_OUTPUT_METADATA").is_ok() {
+                // Blob id 0 clears the property.
+                let id = blob.as_ref().map_or(0, |b| match b.property_value() {
+                    property::Value::Blob(id) => id,
+                    _ => 0,
+                });
+                color.hdr_metadata = Some(id);
+                applied.hdr_metadata = blob.is_some();
+            }
+
+            // `max bpc` is a hint: raise it so the driver may pick a deeper
+            // format, clamped to what the property accepts.
+            if let Some(desc) = desc
+                && prop_mapping.conn_prop_handle(conn, "max bpc").is_ok()
+                && let Some((min, max)) = self.connector_max_bpc_range(conn)
+            {
+                let wanted = (recommended_max_bpc(desc) as u64).clamp(min, max);
+                color.max_bpc = Some(wanted);
+                applied.max_bpc = Some(wanted);
+            }
+        }
+
+        if applied.is_empty() {
+            debug!("connector exposes no HDR properties; nothing to stage");
+            return Ok(applied);
+        }
+
+        // Validate against a complete state, the same way `use_vrr` does: a
+        // request holding only connector properties cannot be checked against a
+        // CRTC that has no mode or framebuffer yet.
+        let test_buffer = self.create_test_buffer(pending.mode.size(), self.plane)?;
+        let plane_config = PlaneState {
+            handle: self.plane,
+            config: Some(PlaneConfig {
+                src: Rectangle::from_size(pending.mode.size().into()).to_f64(),
+                dst: Rectangle::from_size(
+                    (pending.mode.size().0 as i32, pending.mode.size().1 as i32).into(),
+                ),
+                transform: Transform::Normal,
+                alpha: 1.0,
+                damage_clips: None,
+                fb: test_buffer.fb,
+                fence: None,
+            }),
+        };
+
+        let test = |candidate: ColorState| -> bool {
+            let Ok(req) = AtomicRequest::build_request(
+                &prop_mapping,
+                self.crtc,
+                Some(pending.blob),
+                pending.vrr,
+                candidate,
+                &pending.connectors,
+                &[],
+                [&plane_config],
+            ) else {
+                return false;
+            };
+            let Ok(req) = req.build() else { return false };
+            self.fd
+                .atomic_commit(
+                    AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::TEST_ONLY,
+                    req,
+                )
+                .is_ok()
+        };
+
+        // Add one property at a time and keep only what the driver accepts.
+        // Drivers vary in which of these they will take, and an all-or-nothing
+        // commit turns one rejected property into no HDR at all — while telling
+        // us nothing about which one was the problem.
+        let mut accepted = ColorState::default();
+        let probe = |field: &str, candidate: ColorState, accepted: &mut ColorState| -> bool {
+            if test(candidate) {
+                *accepted = candidate;
+                true
+            } else {
+                warn!("driver rejected HDR connector property '{}'", field);
+                false
+            }
+        };
+
+        if color.colorspace.is_some() {
+            let mut c = accepted;
+            c.colorspace = color.colorspace;
+            if !probe("Colorspace", c, &mut accepted) {
+                applied.colorspace = None;
+            }
+        }
+        if color.hdr_metadata.is_some() {
+            let mut c = accepted;
+            c.hdr_metadata = color.hdr_metadata;
+            if !probe("HDR_OUTPUT_METADATA", c, &mut accepted) {
+                applied.hdr_metadata = false;
+            }
+        }
+        if color.max_bpc.is_some() {
+            let mut c = accepted;
+            c.max_bpc = color.max_bpc;
+            if !probe("max bpc", c, &mut accepted) {
+                applied.max_bpc = None;
+            }
+        }
+
+        if accepted == ColorState::default() {
+            return Err(Error::TestFailed(self.crtc));
+        }
+
+        let color = accepted;
+        pending.color = color;
+        // Force the next commit to actually run even if nothing else changed.
+        current.color = ColorState::default();
+
+        // Hold the blob until a later call replaces it.
+        *self.color_blob.lock().unwrap() = blob;
+        debug!(?applied, "staged HDR connector properties");
+
+        Ok(applied)
+    }
+
+    /// Resolve an enum property's raw value from its kernel-visible name.
+    fn enum_value_by_name(&self, prop: property::Handle, name: &str) -> Option<u64> {
+        let info = self.fd.get_property(prop).ok()?;
+        let property::ValueType::Enum(values) = info.value_type() else {
+            return None;
+        };
+        let (raw_values, entries) = values.values();
+        entries
+            .iter()
+            .zip(raw_values.iter())
+            .find(|(entry, _)| entry.name().to_string_lossy() == name)
+            .map(|(_, raw)| *raw)
+    }
+
     pub fn use_vrr(&self, value: bool) -> Result<(), Error> {
         let mut current = self.state.write().unwrap();
         let mut pending = self.pending.write().unwrap();
@@ -655,6 +967,7 @@ impl AtomicDrmSurface {
             self.crtc,
             Some(pending.blob),
             value,
+                pending.color,
             &pending.connectors,
             &[],
             [&plane_config],
@@ -725,6 +1038,7 @@ impl AtomicDrmSurface {
             self.crtc,
             Some(pending.blob),
             pending.vrr,
+                pending.color,
             &pending_conns,
             removed,
             &*planes,
@@ -797,6 +1111,7 @@ impl AtomicDrmSurface {
                 self.crtc,
                 Some(pending.blob),
                 pending.vrr,
+                pending.color,
                 &pending_conns,
                 removed,
                 &*planes,
@@ -884,6 +1199,7 @@ impl AtomicDrmSurface {
             self.crtc,
             None,
             self.state.read().unwrap().vrr,
+            self.state.read().unwrap().color,
             [],
             [],
             &*planes,
@@ -1177,6 +1493,20 @@ impl<'a> AtomicRequest<'a> {
         Ok(())
     }
 
+
+    fn set_connector_color(&mut self, conn: connector::Handle, color: ColorState) {
+        let connector_props = self.connector_props.entry(conn).or_default();
+        if let Some(value) = color.colorspace {
+            connector_props.insert("Colorspace", property::Value::Unknown(value));
+        }
+        if let Some(value) = color.hdr_metadata {
+            connector_props.insert("HDR_OUTPUT_METADATA", property::Value::Blob(value));
+        }
+        if let Some(value) = color.max_bpc {
+            connector_props.insert("max bpc", property::Value::UnsignedRange(value));
+        }
+    }
+
     fn reset_connector(&mut self, conn: connector::Handle) -> Result<(), Error> {
         let connector_props = self.connector_props.entry(conn).or_default();
         connector_props.insert("CRTC_ID", property::Value::CRTC(None));
@@ -1374,6 +1704,26 @@ impl<'a> AtomicRequest<'a> {
             property::Value::CRTC(Some(crtc)),
         );
         Ok(())
+    }
+
+
+    fn set_connector_color(&mut self, conn: connector::Handle, color: ColorState) {
+        if let Some(value) = color.colorspace
+            && let Ok(prop) = self.mapping.conn_prop_handle(conn, "Colorspace")
+        {
+            self.request.add_property(conn, prop, property::Value::Unknown(value));
+        }
+        if let Some(value) = color.hdr_metadata
+            && let Ok(prop) = self.mapping.conn_prop_handle(conn, "HDR_OUTPUT_METADATA")
+        {
+            self.request.add_property(conn, prop, property::Value::Blob(value));
+        }
+        if let Some(value) = color.max_bpc
+            && let Ok(prop) = self.mapping.conn_prop_handle(conn, "max bpc")
+        {
+            self.request
+                .add_property(conn, prop, property::Value::UnsignedRange(value));
+        }
     }
 
     fn reset_connector(&mut self, conn: connector::Handle) -> Result<(), Error> {
@@ -1643,6 +1993,7 @@ impl<'a> AtomicRequest<'a> {
         crtc: crtc::Handle,
         blob: Option<property::Value<'static>>,
         vrr: bool,
+        color: ColorState,
         connectors: impl IntoIterator<Item = &'a connector::Handle>,
         removed_connectors: impl IntoIterator<Item = &'a connector::Handle>,
         planes: impl IntoIterator<Item = &'a PlaneState<'a>>,
@@ -1655,6 +2006,11 @@ impl<'a> AtomicRequest<'a> {
         // for every connector that is new, we need to set our crtc_id
         for conn in connectors {
             req.set_connector(*conn, crtc)?;
+            // Ride the HDR properties along with the surface's own commits.
+            // A connector-only request cannot be validated against a CRTC that
+            // has no mode or framebuffer yet, so these have to travel with the
+            // full state rather than in a commit of their own.
+            req.set_connector_color(*conn, color);
         }
 
         // for every connector that got removed, we need to set no crtc_id.
