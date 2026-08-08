@@ -709,6 +709,8 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
                     unsafe {
                         display.get_mut().dispatch_clients(data).unwrap();
                     }
+                    // Shared across backends: udev, winit and x11 all serve the global.
+                    data.color_management_state.flush_pending_info();
                     Ok(PostAction::Continue)
                 },
             )

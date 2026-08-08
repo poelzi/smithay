@@ -120,6 +120,10 @@ mod tests;
 pub const COLOR_MANAGER_VERSION: u32 = 1;
 
 /// Delegate type for the `wp_color_manager_v1` global and its child objects.
+///
+/// Compositors must call [`ColorManagementState::flush_pending_info`] once per event-loop
+/// iteration, after dispatching clients, or clients that requested image-description
+/// information will wait forever.
 #[derive(Debug)]
 pub struct ColorManagementState {
     global: GlobalId,

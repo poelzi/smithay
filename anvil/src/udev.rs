@@ -541,11 +541,6 @@ pub fn run_udev() {
         } else {
             state.space.refresh();
             state.popups.cleanup();
-            // Emit any queued wp_image_description_info_v1 events. They cannot
-            // be sent from the request handler that creates the object, because
-            // `done` is a destructor event and would free the object's user
-            // data before the backend finishes initialising it.
-            state.color_management_state.flush_pending_info();
             display_handle.flush_clients().unwrap();
         }
     }
