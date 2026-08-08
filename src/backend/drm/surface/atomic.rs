@@ -405,6 +405,8 @@ impl AtomicDrmSurface {
                     damage_clips: None,
                     fb: test_buffer.fb,
                     fence: None,
+                    color_encoding: Default::default(),
+                    color_range: Default::default(),
                 }),
             };
 
@@ -465,6 +467,8 @@ impl AtomicDrmSurface {
                 damage_clips: None,
                 fb: test_buffer.fb,
                 fence: None,
+                color_encoding: Default::default(),
+                color_range: Default::default(),
             }),
         };
 
@@ -526,6 +530,8 @@ impl AtomicDrmSurface {
                 damage_clips: None,
                 fb: test_buffer.fb,
                 fence: None,
+                color_encoding: Default::default(),
+                color_range: Default::default(),
             }),
         };
         let req = AtomicRequest::build_request(
@@ -581,6 +587,8 @@ impl AtomicDrmSurface {
                 damage_clips: None,
                 fb: test_buffer.fb,
                 fence: None,
+                color_encoding: Default::default(),
+                color_range: Default::default(),
             }),
         };
         let req = AtomicRequest::build_request(
@@ -843,6 +851,8 @@ impl AtomicDrmSurface {
                 damage_clips: None,
                 fb: test_buffer.fb,
                 fence: None,
+                color_encoding: Default::default(),
+                color_range: Default::default(),
             }),
         };
 
@@ -966,6 +976,8 @@ impl AtomicDrmSurface {
                 damage_clips: None,
                 fb: test_buffer.fb,
                 fence: None,
+                color_encoding: Default::default(),
+                color_range: Default::default(),
             }),
         };
 

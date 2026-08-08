@@ -462,6 +462,8 @@ struct PlaneProperties {
     pub transform: Transform,
     pub alpha: f32,
     pub format: DrmFormat,
+    pub color_encoding: crate::utils::color::ColorEncoding,
+    pub color_range: crate::utils::color::ColorRange,
 }
 
 impl PlaneProperties {
@@ -818,6 +820,8 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
                     transform: config.properties.transform,
                     damage_clips: config.damage_clips.as_ref().map(|d| d.blob()),
                     fb: *config.buffer.as_ref(),
+                    color_encoding: config.properties.color_encoding,
+                    color_range: config.properties.color_range,
                     fence: config
                         .sync
                         .as_ref()
@@ -1564,6 +1568,8 @@ where
                     transform: Transform::Normal,
                     alpha: 1.0,
                     format: buffer.format(),
+                    color_encoding: Default::default(),
+                    color_range: Default::default(),
                 },
                 buffer: DrmScanoutBuffer {
                     buffer: ScanoutBuffer::Swapchain(Arc::new(buffer)),
@@ -1830,6 +1836,8 @@ where
                     transform: Transform::Normal,
                     alpha: 1.0,
                     format: primary_plane_buffer.format(),
+                    color_encoding: Default::default(),
+                    color_range: Default::default(),
                 },
                 buffer: DrmScanoutBuffer {
                     buffer: ScanoutBuffer::Swapchain(Arc::new(primary_plane_buffer)),
@@ -3415,6 +3423,8 @@ where
                 alpha: 1.0,
                 transform: Transform::Normal,
                 format: framebuffer.format(),
+                color_encoding: Default::default(),
+                color_range: Default::default(),
             },
             buffer: DrmScanoutBuffer {
                 buffer: ScanoutBuffer::Cursor(Arc::new(cursor_buffer)),
@@ -3608,6 +3618,8 @@ where
             alpha,
             transform,
             format: fb.format(),
+            color_encoding: Default::default(),
+            color_range: Default::default(),
         };
         let buffer: DrmScanoutBuffer<
             <A as Allocator>::Buffer,

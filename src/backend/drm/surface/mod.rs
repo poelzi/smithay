@@ -17,7 +17,7 @@ use super::{
     plane_type,
 };
 use crate::utils::DevPath;
-use crate::utils::color::ImageDescription;
+use crate::utils::color::{ColorEncoding, ColorRange, ImageDescription};
 use crate::utils::{Buffer, Physical, Point, Rectangle, Transform};
 use atomic::AtomicDrmSurface;
 pub use atomic::AppliedColorProperties;
@@ -159,6 +159,10 @@ pub struct PlaneConfig<'a> {
     pub fb: framebuffer::Handle,
     /// Optional fence
     pub fence: Option<BorrowedFd<'a>>,
+    /// YCbCr matrix the plane should use to convert this buffer.
+    pub color_encoding: ColorEncoding,
+    /// Quantization range of this buffer.
+    pub color_range: ColorRange,
 }
 
 /// VRR support state
