@@ -174,6 +174,17 @@ where
                     Mutex::new(Some(ImageDescriptionParametricBuilder::default())),
                 );
             }
+            // A version-1 request we do not implement. It carries a `new_id`, so it cannot
+            // fall through to the catch-all below: leaving the object uninitialised makes
+            // wayland-backend panic ("did not provide any object data") while the client is
+            // alive, which lets any client abort the compositor. Posting the error kills the
+            // client, and the backend then accepts the missing object data.
+            wp_color_manager_v1::Request::CreateWindowsScrgb { .. } => {
+                manager.post_error(
+                    wp_color_manager_v1::Error::UnsupportedFeature,
+                    "windows_scrgb image descriptions are not supported",
+                );
+            }
             _ => {
                 warn!("Unknown wp_color_manager_v1 request: {request:?}");
             }
@@ -772,7 +783,11 @@ where
                     }
                     // Spec: max/reference must be strictly greater than min
                     // (min is * 10_000, the others are unscaled).
-                    if max_lum * 10_000 <= min_lum || reference_lum * 10_000 <= min_lum {
+                    // u64: `max_lum * 10_000` overflows u32 above ~429_496, and both
+                    // values come straight from the client.
+                    if (max_lum as u64) * 10_000 <= min_lum as u64
+                        || (reference_lum as u64) * 10_000 <= min_lum as u64
+                    {
                         resource.post_error(Err::InvalidLuminance, "invalid luminance range");
                         return;
                     }
@@ -835,7 +850,7 @@ where
                         return;
                     }
                     // Spec: min_lum is *10_000; max_lum is unscaled. max > min.
-                    if max_lum * 10_000 <= min_lum {
+                    if (max_lum as u64) * 10_000 <= min_lum as u64 {
                         resource.post_error(Err::InvalidLuminance, "max <= min mastering luminance");
                         return;
                     }
