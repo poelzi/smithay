@@ -32,6 +32,7 @@ mod uniform;
 mod version;
 
 pub use error::*;
+pub use shaders::color;
 use format::*;
 pub use shaders::*;
 pub use texture::*;
