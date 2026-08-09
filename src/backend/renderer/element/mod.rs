@@ -697,6 +697,18 @@ where
     fn is_framebuffer_effect(&self) -> bool {
         (*self).is_framebuffer_effect()
     }
+
+    fn image_description(&self) -> crate::utils::color::ImageDescription {
+        (*self).image_description()
+    }
+
+    fn color_encoding(&self) -> crate::utils::color::ColorEncoding {
+        (*self).color_encoding()
+    }
+
+    fn color_range(&self) -> crate::utils::color::ColorRange {
+        (*self).color_range()
+    }
 }
 
 impl<R, E> RenderElement<R> for &E
@@ -1134,6 +1146,45 @@ macro_rules! render_elements_internal {
                         #[$meta]
                     )*
                     Self::$body(x) => $crate::render_elements_internal!(@call is_framebuffer_effect; x)
+                ),*,
+                Self::_GenericCatcher(_) => unreachable!(),
+            }
+        }
+
+        fn image_description(&self) -> $crate::utils::color::ImageDescription {
+            match self {
+                $(
+                    #[allow(unused_doc_comments)]
+                    $(
+                        #[$meta]
+                    )*
+                    Self::$body(x) => $crate::render_elements_internal!(@call image_description; x)
+                ),*,
+                Self::_GenericCatcher(_) => unreachable!(),
+            }
+        }
+
+        fn color_encoding(&self) -> $crate::utils::color::ColorEncoding {
+            match self {
+                $(
+                    #[allow(unused_doc_comments)]
+                    $(
+                        #[$meta]
+                    )*
+                    Self::$body(x) => $crate::render_elements_internal!(@call color_encoding; x)
+                ),*,
+                Self::_GenericCatcher(_) => unreachable!(),
+            }
+        }
+
+        fn color_range(&self) -> $crate::utils::color::ColorRange {
+            match self {
+                $(
+                    #[allow(unused_doc_comments)]
+                    $(
+                        #[$meta]
+                    )*
+                    Self::$body(x) => $crate::render_elements_internal!(@call color_range; x)
                 ),*,
                 Self::_GenericCatcher(_) => unreachable!(),
             }
@@ -1826,6 +1877,18 @@ where
 
     fn is_framebuffer_effect(&self) -> bool {
         self.0.is_framebuffer_effect()
+    }
+
+    fn image_description(&self) -> crate::utils::color::ImageDescription {
+        self.0.image_description()
+    }
+
+    fn color_encoding(&self) -> crate::utils::color::ColorEncoding {
+        self.0.color_encoding()
+    }
+
+    fn color_range(&self) -> crate::utils::color::ColorRange {
+        self.0.color_range()
     }
 }
 

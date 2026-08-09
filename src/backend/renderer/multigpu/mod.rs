@@ -2051,6 +2051,17 @@ where
         self.frame.as_ref().unwrap().output_size()
     }
 
+    fn set_output_image_description(&mut self, description: crate::utils::color::ImageDescription) {
+        self.frame
+            .as_mut()
+            .unwrap()
+            .set_output_image_description(description);
+    }
+
+    fn output_image_description(&self) -> crate::utils::color::ImageDescription {
+        self.frame.as_ref().unwrap().output_image_description()
+    }
+
     #[profiling::function]
     fn wait(&mut self, sync: &sync::SyncPoint) -> Result<(), Self::Error> {
         self.frame.as_mut().unwrap().wait(sync).map_err(Error::Render)

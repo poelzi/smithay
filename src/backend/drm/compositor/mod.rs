@@ -2893,6 +2893,19 @@ where
             return Err(None);
         }
 
+        if self
+            .output_image_description()
+            .is_some_and(|output_description| element.image_description() != output_description)
+        {
+            trace!(
+                element = ?element.id(),
+                element_description = ?element.image_description(),
+                output_description = ?self.output_image_description(),
+                "skipping direct scan-out for element with a mismatched image description"
+            );
+            return Err(None);
+        }
+
         let mut rendering_reason: Option<RenderingReason> = None;
 
         if try_assign_primary_plane {

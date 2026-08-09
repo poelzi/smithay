@@ -91,6 +91,18 @@ impl<E: Element> Element for RescaleRenderElement<E> {
     fn is_framebuffer_effect(&self) -> bool {
         self.element.is_framebuffer_effect()
     }
+
+    fn image_description(&self) -> crate::utils::color::ImageDescription {
+        self.element.image_description()
+    }
+
+    fn color_encoding(&self) -> crate::utils::color::ColorEncoding {
+        self.element.color_encoding()
+    }
+
+    fn color_range(&self) -> crate::utils::color::ColorRange {
+        self.element.color_range()
+    }
 }
 
 impl<R: Renderer, E: RenderElement<R>> RenderElement<R> for RescaleRenderElement<E> {
@@ -290,6 +302,18 @@ impl<E: Element> Element for CropRenderElement<E> {
     fn is_framebuffer_effect(&self) -> bool {
         self.element.is_framebuffer_effect()
     }
+
+    fn image_description(&self) -> crate::utils::color::ImageDescription {
+        self.element.image_description()
+    }
+
+    fn color_encoding(&self) -> crate::utils::color::ColorEncoding {
+        self.element.color_encoding()
+    }
+
+    fn color_range(&self) -> crate::utils::color::ColorRange {
+        self.element.color_range()
+    }
 }
 
 impl<R: Renderer, E: RenderElement<R>> RenderElement<R> for CropRenderElement<E> {
@@ -406,6 +430,18 @@ impl<E: Element> Element for RelocateRenderElement<E> {
 
     fn is_framebuffer_effect(&self) -> bool {
         self.element.is_framebuffer_effect()
+    }
+
+    fn image_description(&self) -> crate::utils::color::ImageDescription {
+        self.element.image_description()
+    }
+
+    fn color_encoding(&self) -> crate::utils::color::ColorEncoding {
+        self.element.color_encoding()
+    }
+
+    fn color_range(&self) -> crate::utils::color::ColorRange {
+        self.element.color_range()
     }
 }
 

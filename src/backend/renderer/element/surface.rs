@@ -276,6 +276,35 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
     where
         R::TextureId: Clone + 'static,
     {
+        Self::from_surface_with_default_description(
+            renderer,
+            surface,
+            states,
+            location,
+            alpha,
+            kind,
+            rc::ImageDescription::SRGB,
+        )
+    }
+
+    /// Create a render element using `default_image_description` for surfaces
+    /// that have not attached a color-management image description.
+    ///
+    /// This lets compositors select their SDR reference luminance while
+    /// retaining the standard sRGB default for existing callers of
+    /// [`WaylandSurfaceRenderElement::from_surface`].
+    pub fn from_surface_with_default_description(
+        renderer: &mut R,
+        surface: &wl_surface::WlSurface,
+        states: &SurfaceData,
+        location: Point<f64, Physical>,
+        alpha: f32,
+        kind: Kind,
+        default_image_description: rc::ImageDescription,
+    ) -> Result<Option<Self>, R::Error>
+    where
+        R::TextureId: Clone + 'static,
+    {
         let id = Id::from_wayland_resource(surface);
         crate::backend::renderer::utils::import_surface(renderer, states)?;
 
@@ -291,7 +320,7 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
             cm.current()
                 .image_description()
                 .and_then(|desc| desc.to_render_description())
-                .unwrap_or(rc::ImageDescription::SRGB)
+                .unwrap_or(default_image_description)
         };
         let (color_encoding, color_range) = {
             let mut cr = states.cached_state.get::<ColorRepresentationSurfaceCachedState>();
