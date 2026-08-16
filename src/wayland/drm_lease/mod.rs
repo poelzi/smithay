@@ -368,12 +368,16 @@ fn get_non_master_fd<P: AsRef<Path>>(path: P) -> Result<OwnedFd, Error> {
     )
     .map_err(Error::UnableToOpenNode)?;
 
-    // Attempt to drop master unconditionally. EINVAL means the fd never had
-    // master to begin with (common on drivers like nvidia-drm that mark all
-    // clients as authenticated regardless of master status)
+    // Attempt to drop master unconditionally. Both of these mean the fd never had
+    // master to begin with, which is the state we wanted anyway: EINVAL on drivers
+    // like nvidia-drm that mark all clients as authenticated regardless of master
+    // status, and EACCES because drm_master_check_perm() rejects a freshly opened
+    // fd (was_master == false) before the EINVAL branch is reachable at all, unless
+    // the caller holds CAP_SYS_ADMIN -- i.e. for every unprivileged compositor.
+    use io::ErrorKind::{InvalidInput, PermissionDenied};
     match drm_ffi::auth::release_master(fd.as_fd()) {
         Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {}
+        Err(e) if matches!(e.kind(), InvalidInput | PermissionDenied) => {}
         Err(e) => return Err(Error::UnableToDropMaster(e)),
     }
 
