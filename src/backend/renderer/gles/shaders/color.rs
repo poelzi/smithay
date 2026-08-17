@@ -334,6 +334,19 @@ impl ColorVariantKey {
         encoding: crate::utils::color::ColorEncoding,
         range: crate::utils::color::ColorRange,
     ) -> Self {
+        Self::derive_with_params(src_description, dst_description, encoding, range).0
+    }
+
+    /// [`ColorVariantKey::derive`] plus the per-draw uniform values the key was
+    /// derived from: the luminance scale and the optional BT.2390 tone-map
+    /// parameters. Use this on the draw path so the parameters are computed
+    /// exactly once.
+    pub fn derive_with_params(
+        src_description: &crate::utils::color::ImageDescription,
+        dst_description: &crate::utils::color::ImageDescription,
+        encoding: crate::utils::color::ColorEncoding,
+        range: crate::utils::color::ColorRange,
+    ) -> (Self, f32, Option<[f32; 3]>) {
         let src_tf =
             TfKind::from_transfer_function(src_description.transfer_function).unwrap_or(TfKind::Srgb);
         let dst_tf =
@@ -342,21 +355,22 @@ impl ColorVariantKey {
             PrimaryConvert::from_primaries(&src_description.primaries, &dst_description.primaries);
         let ycbcr = YcbcrKind::from_color_encoding(encoding);
         let luminance_scale = Self::luminance_scale(src_description, dst_description);
-        let tone_map = Self::tone_map_params(src_description, dst_description).is_some();
+        let tone_map_params = Self::tone_map_params(src_description, dst_description);
 
-        ColorVariantKey {
+        let key = ColorVariantKey {
             src_tf,
             dst_tf,
             primary_convert,
             ycbcr,
             range,
-            tone_map,
+            tone_map: tone_map_params.is_some(),
             force_color_convert: primary_convert == PrimaryConvert::Identity
                 && ycbcr == YcbcrKind::None
                 && matches!(range, crate::utils::color::ColorRange::Full)
                 && src_tf == dst_tf
                 && (luminance_scale - 1.0).abs() > f32::EPSILON,
-        }
+        };
+        (key, luminance_scale, tone_map_params)
     }
 
     /// Luminance scale between a source and destination description.
@@ -374,30 +388,9 @@ impl ColorVariantKey {
         src: &crate::utils::color::ImageDescription,
         dst: &crate::utils::color::ImageDescription,
     ) -> f32 {
-        // cd/m² that a signal value of 1.0 represents for this description.
-        fn full_scale_nits(
-            desc: &crate::utils::color::ImageDescription,
-            reference: f32,
-        ) -> f32 {
-            match desc.transfer_function {
-                crate::utils::color::TransferFunction::St2084Pq => 10_000.0,
-                crate::utils::color::TransferFunction::Hlg => 1_000.0,
-                _ => reference,
-            }
-        }
-
-        match (src.luminance, dst.luminance) {
-            (Some(s), Some(d)) => {
-                let src_nits = full_scale_nits(src, s.reference);
-                let dst_nits = full_scale_nits(dst, d.reference);
-                if dst_nits > 0.0 && src_nits > 0.0 {
-                    src_nits / dst_nits
-                } else {
-                    1.0
-                }
-            }
-            _ => 1.0,
-        }
+        // Shared with the CPU path (`Color32F::convert_color_space`) so both
+        // agree on descriptions without explicit luminance metadata.
+        src.luminance_scale_to(dst)
     }
 
     /// PQ-encoded `(source peak, display peak, display black)` for the BT.2390 roll-off,

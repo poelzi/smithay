@@ -18,6 +18,11 @@ pub(in super::super) struct GlesTexProgramInternal {
     pub(in super::super) uniform_tex_matrix: ffi::types::GLint,
     pub(in super::super) uniform_matrix: ffi::types::GLint,
     pub(in super::super) uniform_alpha: ffi::types::GLint,
+    // Color-conversion uniforms. `-1` (and silently ignored by GL) for
+    // identity variants whose shader source doesn't declare them.
+    pub(in super::super) uniform_color_luminance_scale: ffi::types::GLint,
+    pub(in super::super) uniform_color_tonemap: ffi::types::GLint,
+    pub(in super::super) uniform_color_primary_matrix: ffi::types::GLint,
     pub(in super::super) attrib_vert: ffi::types::GLint,
     pub(in super::super) attrib_vert_position: ffi::types::GLint,
     pub(in super::super) additional_uniforms: HashMap<String, UniformDesc>,

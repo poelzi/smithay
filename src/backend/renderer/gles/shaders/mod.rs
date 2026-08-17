@@ -161,6 +161,9 @@ unsafe fn compile_tex_variant(
     let tex_matrix = c"tex_matrix";
     let alpha = c"alpha";
     let tint = c"tint";
+    let color_luminance_scale = c"color_luminance_scale";
+    let color_tonemap = c"color_tonemap";
+    let color_primary_matrix = c"color_primary_matrix";
 
     let lookup_additional = |prog: ffi::types::GLuint| -> HashMap<String, UniformDesc> {
         additional_uniforms
@@ -193,6 +196,15 @@ unsafe fn compile_tex_variant(
             uniform_alpha: unsafe {
                 gl.GetUniformLocation(program, alpha.as_ptr() as *const ffi::types::GLchar)
             },
+            uniform_color_luminance_scale: unsafe {
+                gl.GetUniformLocation(program, color_luminance_scale.as_ptr() as *const ffi::types::GLchar)
+            },
+            uniform_color_tonemap: unsafe {
+                gl.GetUniformLocation(program, color_tonemap.as_ptr() as *const ffi::types::GLchar)
+            },
+            uniform_color_primary_matrix: unsafe {
+                gl.GetUniformLocation(program, color_primary_matrix.as_ptr() as *const ffi::types::GLchar)
+            },
             attrib_vert: unsafe { gl.GetAttribLocation(program, vert.as_ptr() as *const ffi::types::GLchar) },
             attrib_vert_position: unsafe {
                 gl.GetAttribLocation(program, vert_position.as_ptr() as *const ffi::types::GLchar)
@@ -212,6 +224,21 @@ unsafe fn compile_tex_variant(
             },
             uniform_alpha: unsafe {
                 gl.GetUniformLocation(debug_program, alpha.as_ptr() as *const ffi::types::GLchar)
+            },
+            uniform_color_luminance_scale: unsafe {
+                gl.GetUniformLocation(
+                    debug_program,
+                    color_luminance_scale.as_ptr() as *const ffi::types::GLchar,
+                )
+            },
+            uniform_color_tonemap: unsafe {
+                gl.GetUniformLocation(debug_program, color_tonemap.as_ptr() as *const ffi::types::GLchar)
+            },
+            uniform_color_primary_matrix: unsafe {
+                gl.GetUniformLocation(
+                    debug_program,
+                    color_primary_matrix.as_ptr() as *const ffi::types::GLchar,
+                )
             },
             attrib_vert: unsafe {
                 gl.GetAttribLocation(debug_program, vert.as_ptr() as *const ffi::types::GLchar)

@@ -23,6 +23,11 @@ vec3 color_range_expand_limited(vec3 ycbcr) {
     );
 }
 
+// Limited-range RGB ([16/255, 235/255] on all channels) to full range.
+vec3 color_range_expand_limited_rgb(vec3 rgb) {
+    return (rgb - 16.0 / 255.0) * (255.0 / 219.0);
+}
+
 vec3 color_range_expand_full(vec3 ycbcr) {
     // Full range already maps Y to [0, 1]; Cb/Cr come in as [0, 1] centred
     // at 0.5, shift to [-0.5, 0.5].

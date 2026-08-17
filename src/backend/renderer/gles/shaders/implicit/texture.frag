@@ -21,15 +21,6 @@ uniform float tint;
 #endif
 
 #if defined(COLOR_CONVERT)
-    // Wayland's premultiplied-electrical mode multiplies RGB after the source
-    // transfer function. Nonlinear decoding must operate on straight signal
-    // values, otherwise translucent edges become too dark. Convert back to
-    // destination-electrical premultiplication before blending.
-    #if !defined(NO_ALPHA)
-        float source_alpha = color.a;
-        color.rgb = source_alpha > 0.0 ? color.rgb / source_alpha : vec3(0.0);
-    #endif
-
 uniform float color_luminance_scale;
 #if defined(TONE_MAP)
 uniform vec3 color_tonemap;
@@ -41,6 +32,15 @@ void main() {
     vec4 color = texture2D(tex, v_coords);
 
 #if defined(COLOR_CONVERT)
+    // Wayland's premultiplied-electrical mode multiplies RGB after the source
+    // transfer function. Nonlinear decoding must operate on straight signal
+    // values, otherwise translucent edges become too dark. Convert back to
+    // destination-electrical premultiplication before blending.
+    #if !defined(NO_ALPHA)
+        float source_alpha = color.a;
+        color.rgb = source_alpha > 0.0 ? color.rgb / source_alpha : vec3(0.0);
+    #endif
+
     // YCbCr -> RGB (optional). The `color_range_expand_*` helpers handle both
     // limited and full quantization range.
     #if defined(YCBCR_BT601) || defined(YCBCR_BT709) || defined(YCBCR_BT2020)
@@ -56,6 +56,9 @@ void main() {
         #else
             color.rgb = COLOR_YCBCR_BT2020 * yuv_expanded;
         #endif
+    #elif defined(RANGE_LIMITED)
+        // Limited-range RGB: expand [16/255, 235/255] to [0, 1] on all channels.
+        color.rgb = color_range_expand_limited_rgb(color.rgb);
     #endif
 
     // EOTF: signal -> linear light.

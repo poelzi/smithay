@@ -26,7 +26,10 @@ vec3 color_oetf_linear(vec3 v) {
 
 vec3 color_eotf_srgb(vec3 v) {
     vec3 low = v / 12.92;
-    vec3 high = pow((v + 0.055) / 1.055, vec3(2.4));
+    // Out-of-gamut YCbCr conversions can hand us negative values; pow() of a
+    // negative base is undefined and the resulting NaN survives mix() even
+    // when the low branch is selected, so clamp the base first.
+    vec3 high = pow(max((v + 0.055) / 1.055, vec3(0.0)), vec3(2.4));
     return mix(high, low, step(v, vec3(0.04045)));
 }
 
