@@ -127,6 +127,9 @@ pub struct HdrOutputMetadata {
     pub max_cll: u16,
     /// Maximum frame-average light level, cd/m².
     pub max_fall: u16,
+    /// Explicit tail bytes required by the kernel's 32-byte C layout.
+    /// Keeping them as a field makes serializing the complete object safe.
+    _padding: [u8; 2],
 }
 
 /// CIE 1931 xy chromaticity coordinate in `u16 * 0.00002` units.
@@ -197,9 +200,6 @@ impl HdrOutputMetadata {
             None => (0, 0),
         };
 
-        // Start from a zeroed value rather than a struct literal: the struct
-        // carries two bytes of trailing padding, and the kernel copies the full
-        // 32 bytes. A literal would leave that padding uninitialised.
         let mut meta = HdrOutputMetadata::default();
         meta.metadata_type = Self::METADATA_TYPE_STATIC_TYPE_1;
         meta.eotf = HdmiEotf::from_transfer_function(desc.transfer_function) as u8;
@@ -218,9 +218,8 @@ impl HdrOutputMetadata {
     /// The kernel reads this as `struct hdr_output_metadata`; the layout is
     /// `#[repr(C)]`, matching the C struct including its trailing padding.
     pub fn as_bytes(&self) -> &[u8] {
-        // Safety: HdrOutputMetadata is #[repr(C)] POD. Its two padding bytes are
-        // zeroed by construction in `from_image_description`, so reading the
-        // full size is defined.
+        // Safety: HdrOutputMetadata is #[repr(C)] POD and has an explicit tail
+        // field, so every byte in its 32-byte representation is initialized.
         unsafe { std::slice::from_raw_parts((self as *const Self) as *const u8, std::mem::size_of::<Self>()) }
     }
 }
@@ -247,6 +246,7 @@ mod abi_tests {
         assert_eq!(off(&m.white_point as *const _ as *const u8), 18);
         assert_eq!(off(&m.max_display_mastering_luminance as *const _ as *const u8), 22);
         assert_eq!(off(&m.max_fall as *const _ as *const u8), 28);
+        assert_eq!(off(&m._padding as *const _ as *const u8), 30);
         assert_eq!(m.as_bytes().len(), 32);
     }
 
