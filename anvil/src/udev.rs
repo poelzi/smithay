@@ -655,6 +655,9 @@ struct SurfaceData {
     /// Colour space currently committed on this output's connector, so the
     /// Super+H toggle only re-commits when it actually changes.
     hdr_applied: bool,
+    /// Last runtime state requested for this output. Kept separate from the
+    /// applied state so a rejected transition is not retried every frame.
+    hdr_requested: bool,
 }
 
 impl Drop for SurfaceData {
@@ -1095,6 +1098,7 @@ impl AnvilState<UdevData> {
 
             let disable_direct_scanout = std::env::var("ANVIL_DISABLE_DIRECT_SCANOUT").is_ok();
 
+            let mut hdr_applied = false;
             let dmabuf_feedback = drm_output.with_compositor(|compositor| {
                 compositor.set_debug_flags(self.backend_data.debug_flags);
 
@@ -1104,13 +1108,18 @@ impl AnvilState<UdevData> {
                 // SDR rather than taking the whole surface down with it.
                 if let Some(hdr) = hdr_description {
                     match compositor.set_output_image_description(Some(hdr)) {
-                        Ok(applied) if applied.is_empty() => {
+                        Ok(applied) if applied.colorspace.is_none() || !applied.hdr_metadata => {
                             warn!(
-                                "ANVIL_HDR set but connector exposes no HDR properties; \
-                                 rendering HDR into an SDR sink"
+                                colorspace = ?applied.colorspace,
+                                hdr_metadata = applied.hdr_metadata,
+                                "connector did not apply the required HDR properties; staying SDR"
                             );
+                            if let Err(err) = compositor.set_output_image_description(None) {
+                                warn!("failed to restore SDR connector state: {}", err);
+                            }
                         }
                         Ok(applied) => {
+                            hdr_applied = true;
                             info!(
                                 colorspace = ?applied.colorspace,
                                 max_bpc = ?applied.max_bpc,
@@ -1133,6 +1142,14 @@ impl AnvilState<UdevData> {
                 )
             });
 
+            if hdr_description.is_some() && !hdr_applied {
+                let srgb = self
+                    .color_management_state
+                    .image_description_from_render_description(smithay::utils::color::ImageDescription::SRGB);
+                self.color_management_state
+                    .set_output_image_description(&output, srgb);
+            }
+
             let surface = SurfaceData {
                 dh: self.display_handle.clone(),
                 device_id: node,
@@ -1152,7 +1169,8 @@ impl AnvilState<UdevData> {
                     crate::hdr_pattern::init();
                     Some(Default::default())
                 },
-                hdr_applied: hdr_description.is_some(),
+                hdr_applied,
+                hdr_requested: hdr_description.is_some(),
             };
 
             device.surfaces.insert(crtc, surface);
@@ -1658,14 +1676,14 @@ fn render_surface<'a>(
     // Apply the Super+H toggle. Cheap to check every frame, and only touches
     // KMS when the state actually differs.
     if let Some(want_hdr) = crate::hdr_pattern::hdr_enabled()
-        && want_hdr != surface.hdr_applied
+        && want_hdr != surface.hdr_requested
     {
         let desc = want_hdr.then_some(smithay::utils::color::ImageDescription::HDR10);
         let result = surface
             .drm_output
             .with_compositor(|compositor| compositor.set_output_image_description(desc));
         match result {
-            Ok(applied) => {
+            Ok(applied) if !want_hdr || (applied.colorspace.is_some() && applied.hdr_metadata) => {
                 info!(
                     hdr = want_hdr,
                     colorspace = ?applied.colorspace,
@@ -1674,12 +1692,25 @@ fn render_surface<'a>(
                 );
                 surface.hdr_applied = want_hdr;
             }
+            Ok(applied) => {
+                warn!(
+                    colorspace = ?applied.colorspace,
+                    hdr_metadata = applied.hdr_metadata,
+                    "connector did not apply the required HDR properties; staying SDR"
+                );
+                if let Err(err) = surface
+                    .drm_output
+                    .with_compositor(|compositor| compositor.set_output_image_description(None))
+                {
+                    warn!("failed to restore SDR connector state: {}", err);
+                }
+                surface.hdr_applied = false;
+            }
             Err(err) => {
                 warn!("failed to switch output colour space: {}", err);
-                // Don't retry every frame if the driver refuses.
-                surface.hdr_applied = want_hdr;
             }
         }
+        surface.hdr_requested = want_hdr;
     }
 
     let mut custom_elements: Vec<CustomRenderElements<_>> = Vec::new();
