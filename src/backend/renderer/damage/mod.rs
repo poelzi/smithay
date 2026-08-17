@@ -107,7 +107,8 @@ use crate::{
     backend::renderer::{Frame, element::RenderElementPresentationState},
     output::{Output, OutputModeSource, OutputNoMode},
     utils::{
-        Buffer as BufferCoords, Physical, Rectangle, Scale, Size, Transform, color::ImageDescription,
+        Buffer as BufferCoords, Physical, Rectangle, Scale, Size, Transform,
+        color::{ColorEncoding, ColorRange, ImageDescription},
         user_data::UserDataMap,
     },
 };
@@ -133,6 +134,9 @@ struct ElementInstanceState {
     last_geometry: Rectangle<i32, Physical>,
     last_transform: Transform,
     last_alpha: f32,
+    last_image_description: ImageDescription,
+    last_color_encoding: ColorEncoding,
+    last_color_range: ColorRange,
     last_z_index: usize,
     last_is_framebuffer_effect: bool,
 }
@@ -145,6 +149,9 @@ impl ElementInstanceState {
         geometry: Rectangle<i32, Physical>,
         transform: Transform,
         alpha: f32,
+        image_description: ImageDescription,
+        color_encoding: ColorEncoding,
+        color_range: ColorRange,
         z_index: usize,
         is_framebuffer_effect: bool,
     ) -> bool {
@@ -152,6 +159,9 @@ impl ElementInstanceState {
             && self.last_geometry == geometry
             && self.last_transform == transform
             && self.last_alpha == alpha
+            && self.last_image_description == image_description
+            && self.last_color_encoding == color_encoding
+            && self.last_color_range == color_range
             && self.last_z_index == z_index
             && self.last_is_framebuffer_effect == is_framebuffer_effect
     }
@@ -171,12 +181,25 @@ impl ElementState {
         geometry: Rectangle<i32, Physical>,
         transform: Transform,
         alpha: f32,
+        image_description: ImageDescription,
+        color_encoding: ColorEncoding,
+        color_range: ColorRange,
         z_index: usize,
         is_framebuffer_effect: bool,
     ) -> bool {
-        self.last_instances
-            .iter()
-            .any(|instance| instance.matches(src, geometry, transform, alpha, z_index, is_framebuffer_effect))
+        self.last_instances.iter().any(|instance| {
+            instance.matches(
+                src,
+                geometry,
+                transform,
+                alpha,
+                image_description,
+                color_encoding,
+                color_range,
+                z_index,
+                is_framebuffer_effect,
+            )
+        })
     }
 }
 
@@ -573,6 +596,9 @@ impl OutputDamageTracker {
             let element_geometry = element.geometry(output_scale);
             let element_transform = element.transform();
             let element_alpha = element.alpha();
+            let element_image_description = element.image_description();
+            let element_color_encoding = element.color_encoding();
+            let element_color_range = element.color_range();
             let element_last_state = self.last_state.elements.get(element.id());
             let element_is_framebuffer_effect = element.is_framebuffer_effect();
 
@@ -584,6 +610,9 @@ impl OutputDamageTracker {
                         element_geometry,
                         element_transform,
                         element_alpha,
+                        element_image_description,
+                        element_color_encoding,
+                        element_color_range,
                         render_element_z_index,
                         element_is_framebuffer_effect,
                     )
@@ -824,6 +853,9 @@ impl OutputDamageTracker {
                     let id = elem.id();
                     let elem_src = elem.src();
                     let elem_alpha = elem.alpha();
+                    let elem_image_description = elem.image_description();
+                    let elem_color_encoding = elem.color_encoding();
+                    let elem_color_range = elem.color_range();
                     let elem_geometry = elem.geometry(output_scale);
                     let elem_transform = elem.transform();
                     let element_is_framebuffer_effect = elem.is_framebuffer_effect();
@@ -834,6 +866,9 @@ impl OutputDamageTracker {
                             last_geometry: elem_geometry,
                             last_transform: elem_transform,
                             last_alpha: elem_alpha,
+                            last_image_description: elem_image_description,
+                            last_color_encoding: elem_color_encoding,
+                            last_color_range: elem_color_range,
                             last_z_index: z_index,
                             last_is_framebuffer_effect: element_is_framebuffer_effect,
                         });
@@ -848,6 +883,9 @@ impl OutputDamageTracker {
                                     last_geometry: elem_geometry,
                                     last_transform: elem_transform,
                                     last_alpha: elem_alpha,
+                                    last_image_description: elem_image_description,
+                                    last_color_encoding: elem_color_encoding,
+                                    last_color_range: elem_color_range,
                                     last_z_index: z_index,
                                     last_is_framebuffer_effect: element_is_framebuffer_effect,
                                 }],
