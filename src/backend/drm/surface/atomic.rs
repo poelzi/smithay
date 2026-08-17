@@ -822,7 +822,10 @@ impl AtomicDrmSurface {
                     _ => 0,
                 });
                 color.hdr_metadata = Some(id);
-                applied.hdr_metadata = blob.is_some();
+                // A zero blob id is still a real property update: it clears
+                // stale HDR metadata and must keep this transaction from
+                // taking the early no-properties return below.
+                applied.hdr_metadata = true;
             }
 
             // `max bpc` is a hint: raise it so the driver may pick a deeper
