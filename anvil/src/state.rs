@@ -543,13 +543,17 @@ impl<BackendData: Backend> FractionalScaleHandler for AnvilState<BackendData> {
         // If all the above tests do not lead to a output we just use the first output
         // of the space (which in case of anvil will also be the output a toplevel will
         // initially be placed on)
-        with_states(&surface, |states| {
-            if let Some(output) = self.preferred_output_for_surface(&surface) {
+        //
+        // The output lookup must happen before entering with_states:
+        // preferred_output_for_surface locks the same surface's states, and the
+        // per-surface mutex is not reentrant.
+        if let Some(output) = self.preferred_output_for_surface(&surface) {
+            with_states(&surface, |states| {
                 with_fractional_scale(states, |fractional_scale| {
                     fractional_scale.set_preferred_scale(output.current_scale().fractional_scale());
                 });
-            }
-        });
+            });
+        }
     }
 }
 
