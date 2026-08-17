@@ -135,6 +135,7 @@ pub struct SolidColorRenderElement {
     opaque_regions: Vec<Rectangle<i32, Physical>>,
     commit: CommitCounter,
     color: Color32F,
+    image_description: crate::utils::color::ImageDescription,
     kind: Kind,
 }
 
@@ -147,9 +148,33 @@ impl SolidColorRenderElement {
         alpha: f32,
         kind: Kind,
     ) -> Self {
+        Self::from_buffer_with_description(
+            buffer,
+            location,
+            scale,
+            alpha,
+            kind,
+            crate::utils::color::ImageDescription::SRGB,
+        )
+    }
+
+    /// Create a render element from a [`SolidColorBuffer`] whose color values
+    /// are encoded for `image_description` instead of sRGB.
+    ///
+    /// Pass the output's own description to write the values into the
+    /// framebuffer unconverted — for example for test patterns that encode
+    /// absolute PQ signal levels.
+    pub fn from_buffer_with_description(
+        buffer: &SolidColorBuffer,
+        location: impl Into<Point<i32, Physical>>,
+        scale: impl Into<Scale<f64>>,
+        alpha: f32,
+        kind: Kind,
+        image_description: crate::utils::color::ImageDescription,
+    ) -> Self {
         let geo = Rectangle::new(location.into(), buffer.size.to_physical_precise_round(scale));
         let color = buffer.color * alpha;
-        Self::new(buffer.id.clone(), geo, buffer.commit, color, kind)
+        Self::new_with_description(buffer.id.clone(), geo, buffer.commit, color, kind, image_description)
     }
 
     /// Create a new solid color render element with the specified geometry and color
@@ -159,6 +184,26 @@ impl SolidColorRenderElement {
         commit: impl Into<CommitCounter>,
         color: impl Into<Color32F>,
         kind: Kind,
+    ) -> Self {
+        Self::new_with_description(
+            id,
+            geometry,
+            commit,
+            color,
+            kind,
+            crate::utils::color::ImageDescription::SRGB,
+        )
+    }
+
+    /// [`SolidColorRenderElement::new`], with the color encoded for
+    /// `image_description` instead of sRGB.
+    pub fn new_with_description(
+        id: impl Into<Id>,
+        geometry: Rectangle<i32, Physical>,
+        commit: impl Into<CommitCounter>,
+        color: impl Into<Color32F>,
+        kind: Kind,
+        image_description: crate::utils::color::ImageDescription,
     ) -> Self {
         let color = color.into();
         let src = Rectangle::from_size(geometry.size)
@@ -177,6 +222,7 @@ impl SolidColorRenderElement {
             opaque_regions,
             commit: commit.into(),
             color,
+            image_description,
             kind,
         }
     }
@@ -215,6 +261,10 @@ impl Element for SolidColorRenderElement {
     fn kind(&self) -> Kind {
         self.kind
     }
+
+    fn image_description(&self) -> crate::utils::color::ImageDescription {
+        self.image_description
+    }
 }
 
 impl<R: Renderer> RenderElement<R> for SolidColorRenderElement {
@@ -228,16 +278,11 @@ impl<R: Renderer> RenderElement<R> for SolidColorRenderElement {
         _opaque_regions: &[Rectangle<i32, Physical>],
         _cache: Option<&UserDataMap>,
     ) -> Result<(), R::Error> {
-        // The color is sRGB-encoded, matching this element's
-        // `Element::image_description` default. Route it through the
-        // converting path so an HDR output does not decode signal 1.0 as the
-        // panel's full-scale luminance.
-        frame.draw_solid_color(
-            dst,
-            damage,
-            self.color,
-            crate::utils::color::ImageDescription::SRGB,
-        )
+        // Route the color through the converting path so an HDR output does
+        // not decode an sRGB-encoded signal 1.0 as the panel's full-scale
+        // luminance. Elements carrying the output's own description convert
+        // as identity, i.e. write their values unmodified.
+        frame.draw_solid_color(dst, damage, self.color, self.image_description)
     }
 
     #[inline]
