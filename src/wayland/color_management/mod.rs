@@ -165,8 +165,24 @@ impl Inner {
     }
 
     fn forget(&mut self, desc: &Arc<ImageDescriptionInternal>) {
-        self.known_image_descriptions
-            .retain(|_, weak| !matches!(weak.upgrade(), Some(live) if Arc::ptr_eq(&live, desc)));
+        // Called when *one* protocol handle to `desc` is destroyed. Other
+        // holders — protocol objects, cached surface state, output data — may
+        // still be alive; evicting the intern entry while they are would hand
+        // out a fresh identity for the same contents next time, so only drop
+        // the entry when the destroyed handle was the last reference.
+        //
+        // At this point the strong count is at least 2: the destroyed
+        // resource's user data (which `desc` borrows) plus the `live` upgrade
+        // below. Anything above that is another holder.
+        self.known_image_descriptions.retain(|_, weak| {
+            match weak.upgrade() {
+                Some(live) if Arc::ptr_eq(&live, desc) => Arc::strong_count(desc) > 2,
+                // Different description, still alive: keep.
+                Some(_) => true,
+                // Dead entry: prune while we're here.
+                None => false,
+            }
+        });
     }
 }
 
@@ -968,8 +984,15 @@ impl ColorManagementState {
             inner.description = Some(description);
             inner.instances.iter().cloned().collect()
         };
+        let mut changed = false;
         for instance in instances.iter().filter(|r| r.is_alive()) {
             instance.image_description_changed();
+            changed = true;
+        }
+        // Spec: `image_description_changed` is "followed by one wl_output.done
+        // event common to output events across all extensions".
+        if changed {
+            output.send_done();
         }
     }
 

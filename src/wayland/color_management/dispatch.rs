@@ -415,16 +415,18 @@ where
                     return;
                 };
 
-                let description = _state.preferred_image_description(&surface);
-
-                let Some(description) = description else {
-                    let desc = data_init.init(image_description, GlobalData);
-                    desc.failed(
-                        wp_image_description_v1::Cause::Unsupported,
-                        "no preferred image description configured".into(),
-                    );
-                    return;
-                };
+                // The spec requires this request to immediately deliver a ready
+                // description; `failed` is only allowed for the low-version
+                // case. Fall back to sRGB (like the output-side
+                // get_image_description) when the compositor has not configured
+                // a preference yet.
+                let description = _state.preferred_image_description(&surface).unwrap_or_else(|| {
+                    _state
+                        .color_management_state()
+                        .image_description_from_render_description(
+                            crate::utils::color::ImageDescription::SRGB,
+                        )
+                });
 
                 let id = description.id();
                 let instance = data_init.init(
@@ -447,14 +449,14 @@ where
                     return;
                 };
 
-                let Some(preferred) = _state.preferred_image_description(&surface) else {
-                    let desc = data_init.init(image_description, GlobalData);
-                    desc.failed(
-                        wp_image_description_v1::Cause::Unsupported,
-                        "no preferred image description configured".into(),
-                    );
-                    return;
-                };
+                // Same mandatory-ready contract as get_preferred above.
+                let preferred = _state.preferred_image_description(&surface).unwrap_or_else(|| {
+                    _state
+                        .color_management_state()
+                        .image_description_from_render_description(
+                            crate::utils::color::ImageDescription::SRGB,
+                        )
+                });
 
                 let description = if matches!(preferred.contents(), ImageDescriptionContents::Parametric(_)) {
                     preferred
@@ -998,23 +1000,54 @@ fn is_primaries_supported(state: &ColorManagementState, primaries: Primaries) ->
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// The default primary color volume luminances a named transfer function
+/// implies, per the `wp_color_manager_v1.transfer_function` entries; the
+/// generic fallback is the sRGB set from `set_luminances`.
+fn default_luminances(tf: &TransferFunctionSelection) -> super::Luminances {
+    let (min_scaled, max, reference) = match tf {
+        TransferFunctionSelection::Named(TransferFunction::St2084Pq) => (50, 10_000, 203),
+        TransferFunctionSelection::Named(TransferFunction::Hlg) => (50, 1_000, 203),
+        TransferFunctionSelection::Named(TransferFunction::Bt1886) => (100, 100, 100),
+        _ => (2_000, 80, 80),
+    };
+    super::Luminances {
+        min_lum_scaled: min_scaled,
+        max_lum: max,
+        reference_lum: reference,
+    }
+}
+
 pub(super) fn emit_description_info(info: &WpImageDescriptionInfoV1, description: &ImageDescription) {
     match description.contents() {
         ImageDescriptionContents::Parametric(p) => {
-            match p.primaries {
-                PrimariesSelection::Named(name) => info.primaries_named(name),
-                PrimariesSelection::Custom(c) => info.primaries(
+            // The spec's event list for parametric descriptions: `primaries`,
+            // `luminances`, `target_primaries` and `target_luminance` are
+            // mandatory; `primaries_named` rides along when the set has a
+            // name, and unset optional metadata falls back to the primary
+            // color volume itself.
+            let coords = match p.primaries {
+                PrimariesSelection::Named(name) => {
+                    info.primaries_named(name);
+                    super::render_primaries_from_named(name)
+                        .as_ref()
+                        .map(super::chromaticity_coords_from_render)
+                }
+                PrimariesSelection::Custom(c) => Some(c),
+            };
+            if let Some(c) = coords {
+                info.primaries(
                     c.red_x, c.red_y, c.green_x, c.green_y, c.blue_x, c.blue_y, c.white_x, c.white_y,
-                ),
+                );
             }
             match p.transfer_function {
                 TransferFunctionSelection::Named(name) => info.tf_named(name),
                 TransferFunctionSelection::Power { eexp } => info.tf_power(eexp),
             }
-            if let Some(lum) = &p.luminances {
-                info.luminances(lum.min_lum_scaled, lum.max_lum, lum.reference_lum);
-            }
-            if let Some(mdp) = &p.mastering_display_primaries {
+            let lum = p
+                .luminances
+                .unwrap_or_else(|| default_luminances(&p.transfer_function));
+            info.luminances(lum.min_lum_scaled, lum.max_lum, lum.reference_lum);
+            if let Some(mdp) = p.mastering_display_primaries.as_ref().or(coords.as_ref()) {
                 info.target_primaries(
                     mdp.red_x,
                     mdp.red_y,
@@ -1026,9 +1059,10 @@ pub(super) fn emit_description_info(info: &WpImageDescriptionInfoV1, description
                     mdp.white_y,
                 );
             }
-            if let Some((min, max)) = p.mastering_luminance {
-                info.target_luminance(min, max);
-            }
+            let (target_min, target_max) = p
+                .mastering_luminance
+                .unwrap_or((lum.min_lum_scaled, lum.max_lum));
+            info.target_luminance(target_min, target_max);
             if let Some(cll) = p.max_cll {
                 info.target_max_cll(cll);
             }
@@ -1057,7 +1091,31 @@ pub(super) fn emit_description_info(info: &WpImageDescriptionInfoV1, description
 fn read_icc_file(fd: std::os::fd::OwnedFd, offset: u32, length: u32) -> Result<Vec<u8>, std::io::Error> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let mut file = std::fs::File::from(fd);
+    let file = std::fs::File::from(fd);
+
+    // The fd comes straight from the client, and this read happens on the
+    // compositor's event-loop thread. Refuse anything that is not a regular
+    // file whose size covers the requested window: pipes, sockets, and
+    // char devices can block `read` indefinitely, freezing the whole
+    // compositor. (A hostile userspace filesystem can still stall a regular
+    // file — fully defending against that needs the read moved off-thread —
+    // but this closes off every fd type that blocks by design.)
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ICC profile fd is not a regular file",
+        ));
+    }
+    let end = offset as u64 + length as u64;
+    if metadata.len() < end {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "ICC profile fd is smaller than offset + length",
+        ));
+    }
+
+    let mut file = file;
     file.seek(SeekFrom::Start(offset as u64))?;
     let mut buf = vec![0u8; length as usize];
     file.read_exact(&mut buf)?;
