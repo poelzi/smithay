@@ -337,6 +337,13 @@ impl OutputDamageTracker {
     /// `HDR_OUTPUT_METADATA`, otherwise the shader and the sink disagree about
     /// what the pixels mean.
     pub fn set_output_image_description(&mut self, description: Option<ImageDescription>) {
+        if self.output_image_description != description {
+            // Existing swapchain contents were encoded for the previous output
+            // description. Resetting the tracked state makes the next render
+            // damage the complete output, independently of buffer age or
+            // element-local damage.
+            self.last_state = Default::default();
+        }
         self.output_image_description = description;
     }
 
