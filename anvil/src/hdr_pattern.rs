@@ -16,7 +16,7 @@
 //! blows out to white a third of the way across, the sink is being fed sRGB
 //! and the connector metadata did not take effect.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use smithay::{
     backend::renderer::{
@@ -62,16 +62,37 @@ static CURRENT: AtomicUsize = AtomicUsize::new(0);
 /// the same pixels, with only the output's colour space changing. If HDR is
 /// actually engaged the difference is unmistakable; if it is not, the two look
 /// identical.
-static HDR_ENABLED: AtomicBool = AtomicBool::new(false);
+const HDR_AUTO: u8 = 0;
+const HDR_SDR: u8 = 1;
+const HDR_HDR: u8 = 2;
+static HDR_OVERRIDE: AtomicU8 = AtomicU8::new(HDR_AUTO);
+
+/// Explicit HDR policy from `ANVIL_HDR`, or `None` to use each connector's
+/// EDID capability independently.
+pub fn hdr_env_override() -> Option<bool> {
+    match std::env::var("ANVIL_HDR").ok().as_deref() {
+        Some("0") => Some(false),
+        Some(_) => Some(true),
+        None => None,
+    }
+}
 
 /// Flip HDR on the outputs. Returns the new state.
 pub fn toggle_hdr() -> bool {
-    !HDR_ENABLED.fetch_xor(true, Ordering::SeqCst)
+    let current = HDR_OVERRIDE.load(Ordering::SeqCst);
+    let next = if current == HDR_SDR { HDR_HDR } else { HDR_SDR };
+    HDR_OVERRIDE.store(next, Ordering::SeqCst);
+    next == HDR_HDR
 }
 
-/// Whether the outputs should be in HDR right now.
-pub fn hdr_enabled() -> bool {
-    HDR_ENABLED.load(Ordering::SeqCst)
+/// Runtime override for the outputs, if the environment or key binding set
+/// one. `None` leaves every output in its independently detected initial mode.
+pub fn hdr_enabled() -> Option<bool> {
+    match HDR_OVERRIDE.load(Ordering::SeqCst) {
+        HDR_SDR => Some(false),
+        HDR_HDR => Some(true),
+        _ => None,
+    }
 }
 
 /// The available test patterns.
@@ -134,7 +155,12 @@ pub fn init() {
                 Ordering::SeqCst,
             );
         }
-        HDR_ENABLED.store(std::env::var_os("ANVIL_HDR").is_some(), Ordering::SeqCst);
+        let override_value = match hdr_env_override() {
+            Some(false) => HDR_SDR,
+            Some(true) => HDR_HDR,
+            None => HDR_AUTO,
+        };
+        HDR_OVERRIDE.store(override_value, Ordering::SeqCst);
         tracing::info!("HDR test patterns — Super+P cycles, Super+Shift+P goes back");
         tracing::info!("Super+H toggles the output between HDR and SDR for A/B comparison");
         for p in Pattern::ALL {

@@ -997,11 +997,8 @@ impl AnvilState<UdevData> {
             // panels that under-report, `ANVIL_HDR=0` forces it off.
             let hdr_capability =
                 smithay_drm_extras::display_info::hdr_capability(drm_device, connector.handle());
-            let want_hdr = match std::env::var("ANVIL_HDR").ok().as_deref() {
-                Some("0") => false,
-                Some(_) => true,
-                None => hdr_capability.is_some_and(|c| c.supports_hdr10()),
-            };
+            let want_hdr = crate::hdr_pattern::hdr_env_override()
+                .unwrap_or_else(|| hdr_capability.is_some_and(|c| c.supports_hdr10()));
             info!(
                 connector = ?connector.interface(),
                 ?hdr_capability,
@@ -1660,8 +1657,9 @@ fn render_surface<'a>(
 
     // Apply the Super+H toggle. Cheap to check every frame, and only touches
     // KMS when the state actually differs.
-    let want_hdr = crate::hdr_pattern::hdr_enabled();
-    if want_hdr != surface.hdr_applied {
+    if let Some(want_hdr) = crate::hdr_pattern::hdr_enabled()
+        && want_hdr != surface.hdr_applied
+    {
         let desc = want_hdr.then_some(smithay::utils::color::ImageDescription::HDR10);
         let result = surface
             .drm_output
