@@ -179,3 +179,68 @@ fn render_description_round_trips_custom_values() {
     let contents = ImageDescriptionContents::Parametric(parametric_from_render_description(&render));
     assert_eq!(render_description_from_contents(&contents), Some(render));
 }
+
+// ---------------------------------------------------------------------------
+// Background ICC reader
+// ---------------------------------------------------------------------------
+
+#[test]
+fn icc_reader_round_trips_bytes_at_offset() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(b"HEADmocked-icc-profile-bytesTAIL").unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+
+    let bytes = super::read_icc_from_fd(file, 4, 24).expect("read should succeed");
+    assert_eq!(&bytes, b"mocked-icc-profile-bytes");
+}
+
+#[test]
+fn icc_reader_rejects_short_files() {
+    use std::io::Write;
+
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(b"too short").unwrap();
+
+    // Requested window extends past EOF: the spec's out_of_file case.
+    assert!(matches!(
+        super::read_icc_from_fd(file.try_clone().unwrap(), 0, 100),
+        Err(super::IccReadError::OutOfFile)
+    ));
+    assert!(matches!(
+        super::read_icc_from_fd(file, 8, 2),
+        Err(super::IccReadError::OutOfFile)
+    ));
+}
+
+#[test]
+fn icc_reader_rejects_non_regular_files() {
+    // A pipe read end: not a regular file, and reading it could block forever.
+    let (read_end, _write_end) = std::io::pipe().unwrap();
+    let file = std::fs::File::from(std::os::fd::OwnedFd::from(read_end));
+    assert!(matches!(
+        super::read_icc_from_fd(file, 0, 16),
+        Err(super::IccReadError::NotRegularFile)
+    ));
+}
+
+#[test]
+fn icc_builder_source_states() {
+    // Inline data still builds synchronously.
+    let mut b = ImageDescriptionIccBuilder::default();
+    assert!(!b.is_set());
+    assert!(!b.set_data(vec![1, 2, 3]));
+    assert!(b.is_set());
+    assert!(b.set_data(vec![4]));
+    assert!(matches!(
+        b.build(),
+        Ok(ImageDescriptionContents::Icc { .. })
+    ));
+
+    // An empty builder reports the incomplete set.
+    assert_eq!(
+        ImageDescriptionIccBuilder::default().build().unwrap_err(),
+        DescriptionError::IncompleteSet
+    );
+}

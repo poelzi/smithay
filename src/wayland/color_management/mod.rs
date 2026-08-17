@@ -83,7 +83,7 @@ use std::{
     hash::{Hash, Hasher},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -137,11 +137,30 @@ struct Inner {
     /// `wp_image_description_info_v1` objects whose events have not been sent
     /// yet. See [`ColorManagementState::flush_pending_info`].
     pending_info: Vec<(WpImageDescriptionInfoV1, ImageDescription)>,
+    /// Background ICC reads that have not delivered their result yet. Drained
+    /// by [`ColorManagementState::flush_pending`].
+    pending_icc: Vec<Arc<IccReadJob>>,
+    /// Number of reader threads currently alive, bounded by
+    /// [`MAX_CONCURRENT_ICC_READS`].
+    active_icc_reads: Arc<AtomicUsize>,
+    /// Invoked by reader threads when a result is ready, so an idle event loop
+    /// wakes up and runs [`ColorManagementState::flush_pending`].
+    icc_waker: Option<IccWaker>,
     supported_rendering_intents: HashSet<RenderIntent>,
     supported_features: HashSet<Feature>,
     supported_tf_named: HashSet<TransferFunction>,
     supported_primaries_named: HashSet<Primaries>,
     known_image_descriptions: HashMap<ImageDescriptionContents, Weak<ImageDescriptionInternal>>,
+}
+
+/// Newtype so `Inner` keeps deriving `Debug` despite the waker closure.
+#[derive(Clone)]
+struct IccWaker(Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for IccWaker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IccWaker")
+    }
 }
 
 impl Inner {
@@ -713,23 +732,180 @@ impl ImageDescriptionParametricBuilder {
 }
 
 /// State of an in-progress [`ImageDescriptionContents::Icc`] build.
+///
+/// Holds either inline profile bytes (compositor-side
+/// [`ColorManagementState::build_icc`] path, or tests) or a handle to a
+/// background read of a client-supplied fd (protocol path — the compositor
+/// never performs client-fd I/O on the event-loop thread).
 #[derive(Debug, Default)]
 pub struct ImageDescriptionIccBuilder {
-    data: Option<Vec<u8>>,
+    source: Option<IccSource>,
+}
+
+#[derive(Debug)]
+pub(crate) enum IccSource {
+    /// Profile bytes available inline.
+    Data(Vec<u8>),
+    /// Profile being read from a client fd by a reader thread.
+    Reading(Arc<IccReadJob>),
 }
 
 impl ImageDescriptionIccBuilder {
     /// Replace the ICC data. Returns `true` if data was already set.
     pub fn set_data(&mut self, data: Vec<u8>) -> bool {
-        let already = self.data.is_some();
-        self.data = Some(data);
+        let already = self.source.is_some();
+        self.source = Some(IccSource::Data(data));
         already
     }
 
+    /// Attach a background read as the data source. Returns `true` if a
+    /// source was already set.
+    pub(crate) fn set_job(&mut self, job: Arc<IccReadJob>) -> bool {
+        let already = self.source.is_some();
+        self.source = Some(IccSource::Reading(job));
+        already
+    }
+
+    /// Whether a data source (inline bytes or a running read) has been set.
+    pub(crate) fn is_set(&self) -> bool {
+        self.source.is_some()
+    }
+
+    /// Consume the builder and yield the configured source.
+    pub(crate) fn take_source(self) -> Result<IccSource, DescriptionError> {
+        self.source.ok_or(DescriptionError::IncompleteSet)
+    }
+
     /// Consume the builder and produce the ICC contents.
+    ///
+    /// Only inline data (via [`ImageDescriptionIccBuilder::set_data`]) can be
+    /// built synchronously; a builder driven by the protocol's background
+    /// reader is consumed through the dispatch layer instead.
     pub fn build(self) -> Result<ImageDescriptionContents, DescriptionError> {
-        let data = self.data.ok_or(DescriptionError::IncompleteSet)?;
-        Ok(ImageDescriptionContents::Icc { data: data.into() })
+        match self.take_source()? {
+            IccSource::Data(data) => Ok(ImageDescriptionContents::Icc { data: data.into() }),
+            IccSource::Reading(_) => Err(DescriptionError::IncompleteSet),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background ICC file reader
+// ---------------------------------------------------------------------------
+
+/// Upper bound on concurrently running ICC reader threads.
+///
+/// A read from a hostile fd (for example an unprivileged FUSE mount whose
+/// `read` never returns) parks its detached reader thread forever. The cap
+/// bounds how many threads a malicious client can park; requests beyond it
+/// fail with `wp_image_description_v1.failed(operating_system)` instead of
+/// spawning more. Honest clients read one or two profiles at startup and
+/// never come close.
+const MAX_CONCURRENT_ICC_READS: usize = 8;
+
+/// Why a background ICC read failed.
+#[derive(Debug)]
+pub(crate) enum IccReadError {
+    /// The fd does not refer to a regular file (spec: `bad_fd`).
+    NotRegularFile,
+    /// `offset + length` exceeds the file size, or the file shrank while
+    /// reading (spec: `out_of_file`).
+    OutOfFile,
+    /// An I/O error independent of the client
+    /// (spec: `wp_image_description_v1.failed(operating_system)`).
+    Io(std::io::Error),
+    /// The [`MAX_CONCURRENT_ICC_READS`] cap was hit.
+    TooManyReads,
+}
+
+/// State of one background ICC read, written by the reader thread.
+#[derive(Debug)]
+pub(crate) enum IccJobState {
+    /// The reader thread has not finished yet.
+    Running,
+    /// The read finished; the result awaits processing by
+    /// [`ColorManagementState::flush_pending`].
+    Done(Result<Vec<u8>, IccReadError>),
+    /// The result was taken and processed.
+    Consumed,
+}
+
+/// A background ICC read tying the reader thread's result to the protocol
+/// objects that need completing.
+#[derive(Debug)]
+pub(crate) struct IccReadJob {
+    pub(crate) state: Mutex<IccJobState>,
+    /// The creator, for the spec-mandated `bad_fd` / `out_of_file` protocol
+    /// errors while it is still alive.
+    pub(crate) creator: WlWeak<WpImageDescriptionCreatorIccV1>,
+    /// The pending `wp_image_description_v1`, filled in by `create`.
+    pub(crate) description: Mutex<Option<WlWeak<WpImageDescriptionV1>>>,
+}
+
+/// The reader-thread body: validate the fd and pull `length` bytes at
+/// `offset`. Runs off the event loop; every fd syscall (including the fstat)
+/// may block indefinitely on a hostile filesystem without affecting the
+/// compositor.
+pub(crate) fn read_icc_from_fd(
+    mut file: std::fs::File,
+    offset: u32,
+    length: u32,
+) -> Result<Vec<u8>, IccReadError> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let metadata = file.metadata().map_err(IccReadError::Io)?;
+    if !metadata.is_file() {
+        return Err(IccReadError::NotRegularFile);
+    }
+    if metadata.len() < offset as u64 + length as u64 {
+        return Err(IccReadError::OutOfFile);
+    }
+
+    file.seek(SeekFrom::Start(offset as u64)).map_err(IccReadError::Io)?;
+    let mut buf = vec![0u8; length as usize];
+    file.read_exact(&mut buf).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            IccReadError::OutOfFile
+        } else {
+            IccReadError::Io(err)
+        }
+    })?;
+    Ok(buf)
+}
+
+/// User data of `wp_image_description_v1` objects created from an ICC creator
+/// whose profile is delivered by the background reader.
+///
+/// The object starts out pending; [`ColorManagementState::flush_pending`]
+/// moves it to ready (after [`ColorManagementHandler::verify_icc`]) or failed.
+#[derive(Debug)]
+pub struct IccImageDescriptionUserData {
+    pub(crate) state: Mutex<IccDescriptionState>,
+}
+
+#[derive(Debug)]
+pub(crate) enum IccDescriptionState {
+    /// The background read has not completed yet.
+    Pending,
+    /// The profile was read, verified, and interned.
+    Ready(ImageDescription),
+    /// The read or verification failed; `failed` was sent.
+    Failed,
+}
+
+impl IccImageDescriptionUserData {
+    pub(crate) fn pending() -> Self {
+        Self {
+            state: Mutex::new(IccDescriptionState::Pending),
+        }
+    }
+
+    /// The interned description, once ready.
+    pub(crate) fn description(&self) -> Option<ImageDescription> {
+        match &*self.state.lock().unwrap() {
+            IccDescriptionState::Ready(desc) => Some(desc.clone()),
+            _ => None,
+        }
     }
 }
 
@@ -899,6 +1075,7 @@ impl ColorManagementState {
             + Dispatch<WpColorManagementSurfaceV1, ColorManagementSurfaceUserData>
             + Dispatch<WpColorManagementSurfaceFeedbackV1, ColorManagementSurfaceFeedbackUserData>
             + Dispatch<WpImageDescriptionV1, ImageDescriptionUserData>
+            + Dispatch<WpImageDescriptionV1, IccImageDescriptionUserData>
             + Dispatch<WpImageDescriptionV1, GlobalData>
             + Dispatch<WpImageDescriptionInfoV1, GlobalData>
             + Dispatch<WpImageDescriptionCreatorIccV1, Mutex<Option<ImageDescriptionIccBuilder>>>
@@ -918,6 +1095,9 @@ impl ColorManagementState {
 
         let inner = Arc::new(Mutex::new(Inner {
             pending_info: Vec::new(),
+            pending_icc: Vec::new(),
+            active_icc_reads: Arc::new(AtomicUsize::new(0)),
+            icc_waker: None,
             supported_rendering_intents,
             supported_features: supported_features.into_iter().collect(),
             supported_tf_named: supported_tf_named.into_iter().collect(),
@@ -1093,9 +1273,33 @@ impl ColorManagementOutputUserData {
 }
 
 impl ColorManagementState {
+    /// Process queued protocol work: emit pending
+    /// `wp_image_description_info_v1` events and complete finished background
+    /// ICC reads (verification, interning, `ready` / `failed`).
+    ///
+    /// Call once per event-loop iteration, next to `flush_clients`. Register a
+    /// waker with [`ColorManagementState::set_waker`] so an otherwise idle
+    /// event loop wakes up when a reader thread finishes.
+    ///
+    /// A compositor that never calls this leaves clients waiting forever for
+    /// image-description information and ICC `ready` events.
+    pub fn flush_pending<D: ColorManagementHandler>(state: &mut D) {
+        Self::flush_icc_reads(state);
+        state.color_management_state().flush_pending_info();
+    }
+
+    /// Register the callback reader threads invoke when a background ICC read
+    /// completes — typically `move || loop_signal.wakeup()` — so the
+    /// compositor runs [`ColorManagementState::flush_pending`] promptly even
+    /// while idle.
+    pub fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+        self.inner.lock().unwrap().icc_waker = Some(IccWaker(Arc::new(waker)));
+    }
+
     /// Emit the queued `wp_image_description_info_v1` events.
     ///
-    /// Call once per event-loop iteration, next to `flush_clients`.
+    /// Prefer [`ColorManagementState::flush_pending`], which also completes
+    /// background ICC reads; this method only covers the info half.
     ///
     /// The events cannot be sent from the `get_information` handler that
     /// creates the object: `wp_image_description_info_v1.done` is a
@@ -1104,9 +1308,6 @@ impl ColorManagementState {
     /// the new object's data into once the handler returns. Sending it inline
     /// is a use-after-free (SIGSEGV in `resource_dispatcher`). Queueing the
     /// object and emitting after the callback has returned avoids that.
-    ///
-    /// A compositor that never calls this leaves clients waiting forever for
-    /// the information they asked for.
     pub fn flush_pending_info(&self) {
         let pending = std::mem::take(&mut self.inner.lock().unwrap().pending_info);
         for (info, description) in pending {
@@ -1117,6 +1318,175 @@ impl ColorManagementState {
             // Destructor event: destroys `info`. Safe here — we are no longer
             // inside the request callback that created it.
             info.done();
+        }
+    }
+
+    /// Start a background read of a client-supplied ICC fd.
+    ///
+    /// The returned job is registered with the pending queue; its result is
+    /// picked up by [`ColorManagementState::flush_pending`] (or inline by the
+    /// `create` handler if the read finishes first).
+    pub(crate) fn spawn_icc_read(
+        &self,
+        creator: &WpImageDescriptionCreatorIccV1,
+        file: std::fs::File,
+        offset: u32,
+        length: u32,
+    ) -> Arc<IccReadJob> {
+        let job = Arc::new(IccReadJob {
+            state: Mutex::new(IccJobState::Running),
+            creator: creator.downgrade(),
+            description: Mutex::new(None),
+        });
+
+        let (waker, active) = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.pending_icc.push(job.clone());
+            (inner.icc_waker.clone(), inner.active_icc_reads.clone())
+        };
+
+        let permitted = active
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < MAX_CONCURRENT_ICC_READS).then_some(n + 1)
+            })
+            .is_ok();
+        if !permitted {
+            warn!("refusing ICC read: too many concurrent reader threads");
+            *job.state.lock().unwrap() = IccJobState::Done(Err(IccReadError::TooManyReads));
+            return job;
+        }
+
+        let thread_job = job.clone();
+        let spawned = std::thread::Builder::new()
+            .name("smithay-icc-read".into())
+            .spawn(move || {
+                let result = read_icc_from_fd(file, offset, length);
+                *thread_job.state.lock().unwrap() = IccJobState::Done(result);
+                active.fetch_sub(1, Ordering::SeqCst);
+                if let Some(waker) = waker {
+                    (waker.0)();
+                }
+            });
+        if let Err(err) = spawned {
+            self.inner
+                .lock()
+                .unwrap()
+                .active_icc_reads
+                .fetch_sub(1, Ordering::SeqCst);
+            *job.state.lock().unwrap() = IccJobState::Done(Err(IccReadError::Io(err)));
+        }
+        job
+    }
+
+    /// Complete every finished background ICC read.
+    fn flush_icc_reads<D: ColorManagementHandler>(state: &mut D) {
+        let finished: Vec<Arc<IccReadJob>> = {
+            let mut inner = state.color_management_state().inner.lock().unwrap();
+            let mut finished = Vec::new();
+            inner.pending_icc.retain(|job| match &*job.state.lock().unwrap() {
+                IccJobState::Done(_) => {
+                    finished.push(job.clone());
+                    false
+                }
+                IccJobState::Consumed => false,
+                // Still running: keep unless nothing can consume the result
+                // any more (creator destroyed without `create`, or the pending
+                // description already gone).
+                IccJobState::Running => {
+                    job.creator.upgrade().is_ok() || job.description.lock().unwrap().is_some()
+                }
+            });
+            finished
+        };
+        for job in finished {
+            complete_icc_job(state, &job);
+        }
+    }
+}
+
+/// Process one finished ICC read: verify, intern, and send `ready`, or map
+/// the error to the spec's protocol errors / `failed` causes.
+///
+/// Also used inline by the `create` handler when the read finished before the
+/// client issued `create`.
+pub(crate) fn complete_icc_job<D: ColorManagementHandler>(state: &mut D, job: &IccReadJob) {
+    use wp_image_description_v1::Cause;
+    use wayland_protocols::wp::color_management::v1::server::{
+        wp_image_description_creator_icc_v1, wp_image_description_v1,
+    };
+
+    let result = match std::mem::replace(&mut *job.state.lock().unwrap(), IccJobState::Consumed) {
+        IccJobState::Done(result) => result,
+        // Nothing to do (either still running or already processed); restore
+        // the running marker in the former case is unnecessary — this is only
+        // called for jobs observed as `Done`.
+        other => {
+            *job.state.lock().unwrap() = other;
+            return;
+        }
+    };
+
+    let resource = job
+        .description
+        .lock()
+        .unwrap()
+        .clone()
+        .and_then(|weak| weak.upgrade().ok());
+
+    match result {
+        Ok(bytes) => {
+            let Some(resource) = resource else {
+                // Created-and-destroyed (or never created) while reading:
+                // discard the bytes.
+                return;
+            };
+            if !state.verify_icc(&bytes) {
+                if let Some(data) = resource.data::<IccImageDescriptionUserData>() {
+                    *data.state.lock().unwrap() = IccDescriptionState::Failed;
+                }
+                resource.failed(Cause::Unsupported, "compositor rejected ICC profile".into());
+                return;
+            }
+            let description = state
+                .color_management_state()
+                .inner
+                .lock()
+                .unwrap()
+                .intern(ImageDescriptionContents::Icc { data: bytes.into() });
+            let id = description.id();
+            if let Some(data) = resource.data::<IccImageDescriptionUserData>() {
+                *data.state.lock().unwrap() = IccDescriptionState::Ready(description);
+            }
+            dispatch::send_ready(&resource, id);
+        }
+        Err(err) => {
+            // The spec ties bad_fd / out_of_file to the creator; post them
+            // there while it is still alive. Otherwise (creator consumed by
+            // `create`) the description reports failed(operating_system).
+            let creator = job.creator.upgrade().ok();
+            match (&err, creator) {
+                (IccReadError::NotRegularFile, Some(creator)) => creator.post_error(
+                    wp_image_description_creator_icc_v1::Error::BadFd,
+                    "ICC profile fd is not a regular file",
+                ),
+                (IccReadError::OutOfFile, Some(creator)) => creator.post_error(
+                    wp_image_description_creator_icc_v1::Error::OutOfFile,
+                    "offset + length exceeds the ICC file size",
+                ),
+                _ => {}
+            }
+            if let Some(resource) = resource {
+                if let Some(data) = resource.data::<IccImageDescriptionUserData>() {
+                    *data.state.lock().unwrap() = IccDescriptionState::Failed;
+                }
+                let message = match err {
+                    IccReadError::NotRegularFile => "ICC profile fd is not a regular file".into(),
+                    IccReadError::OutOfFile => "offset + length exceeds the ICC file size".into(),
+                    IccReadError::TooManyReads => "too many concurrent ICC reads".into(),
+                    IccReadError::Io(err) => format!("failed to read ICC file: {err}"),
+                };
+                resource.failed(Cause::OperatingSystem, message);
+            }
         }
     }
 }

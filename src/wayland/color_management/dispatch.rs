@@ -22,7 +22,7 @@ use super::{
     ChromaticityCoords, ColorManagementHandler, ColorManagementOutputData, ColorManagementOutputUserData,
     ColorManagementState, ColorManagementSurfaceCachedState, ColorManagementSurfaceData,
     ColorManagementSurfaceFeedbackUserData, ColorManagementSurfaceUserData, DescriptionError,
-    ImageDescription, ImageDescriptionContents, ImageDescriptionIccBuilder,
+    IccImageDescriptionUserData, ImageDescription, ImageDescriptionContents, ImageDescriptionIccBuilder,
     ImageDescriptionParametricBuilder, ImageDescriptionUserData, PrimariesSelection,
     TransferFunctionSelection,
 };
@@ -312,7 +312,19 @@ where
                     return;
                 };
 
-                let Some(desc_data) = image_description.data::<ImageDescriptionUserData>() else {
+                // Ready descriptions come in two shapes: the eager
+                // `ImageDescriptionUserData` (parametric / synchronous ICC) and
+                // the background-read ICC variant, which is only usable once
+                // its read completed and `ready` was sent.
+                let description = image_description
+                    .data::<ImageDescriptionUserData>()
+                    .map(|data| data.description.clone())
+                    .or_else(|| {
+                        image_description
+                            .data::<IccImageDescriptionUserData>()
+                            .and_then(|data| data.description())
+                    });
+                let Some(description) = description else {
                     resource.post_error(
                         wp_color_management_surface_v1::Error::ImageDescription,
                         "image description is not ready",
@@ -346,7 +358,6 @@ where
                     return;
                 }
 
-                let description = desc_data.description.clone();
                 compositor::with_states(&surface, |states| {
                     let mut cached = states.cached_state.get::<ColorManagementSurfaceCachedState>();
                     *cached.pending() = ColorManagementSurfaceCachedState {
@@ -599,6 +610,7 @@ where
 impl<D> Dispatch2<WpImageDescriptionCreatorIccV1, D> for Mutex<Option<ImageDescriptionIccBuilder>>
 where
     D: Dispatch<WpImageDescriptionV1, ImageDescriptionUserData>
+        + Dispatch<WpImageDescriptionV1, IccImageDescriptionUserData>
         + Dispatch<WpImageDescriptionV1, GlobalData>
         + ColorManagementHandler
         + 'static,
@@ -633,79 +645,140 @@ where
                     return;
                 };
 
-                let file_bytes = match read_icc_file(icc_profile, offset, length) {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        resource.post_error(
-                            wp_image_description_creator_icc_v1::Error::BadFd,
-                            format!("failed to read ICC file: {err}"),
-                        );
-                        return;
-                    }
-                };
-
-                if builder.set_data(file_bytes) {
+                if builder.is_set() {
                     resource.post_error(
                         wp_image_description_creator_icc_v1::Error::AlreadySet,
                         "ICC file was already set",
                     );
+                    return;
                 }
+
+                // Non-blocking seekability probe: pipes and sockets fail with
+                // ESPIPE without performing any I/O, matching the spec's
+                // request-time `bad_fd` for the common case. Everything else
+                // about the fd — including fstat, which can also stall on a
+                // hostile userspace filesystem — is inspected on the reader
+                // thread, never on the event loop.
+                use std::io::Seek;
+                let mut file = std::fs::File::from(icc_profile);
+                if file.stream_position().is_err() {
+                    resource.post_error(
+                        wp_image_description_creator_icc_v1::Error::BadFd,
+                        "ICC profile fd is not seekable",
+                    );
+                    return;
+                }
+
+                // Spec: "A compositor may read the file at any time starting
+                // from this request" — start eagerly so the profile is often
+                // already available when `create` arrives.
+                let job = state
+                    .color_management_state()
+                    .spawn_icc_read(resource, file, offset, length);
+                builder.set_job(job);
             }
             wp_image_description_creator_icc_v1::Request::Create { image_description } => {
                 let mut guard = self.lock().unwrap();
                 let Some(builder) = guard.take() else {
                     return;
                 };
+                drop(guard);
 
-                let contents = match builder.build() {
-                    Ok(c) => c,
-                    Err(DescriptionError::IncompleteSet) => {
+                let source = match builder.take_source() {
+                    Ok(source) => source,
+                    Err(_) => {
                         resource.post_error(
                             wp_image_description_creator_icc_v1::Error::IncompleteSet,
                             "ICC file was not set",
                         );
                         return;
                     }
-                    Err(err) => {
-                        resource.post_error(
-                            wp_image_description_creator_icc_v1::Error::IncompleteSet,
-                            format!("ICC creation failed: {err}"),
+                };
+
+                match source {
+                    // Inline bytes (compositor-side builder): synchronous path.
+                    super::IccSource::Data(bytes) => {
+                        if !state.verify_icc(&bytes) {
+                            let failed = data_init.init(image_description, GlobalData);
+                            failed.failed(
+                                wp_image_description_v1::Cause::Unsupported,
+                                "compositor rejected ICC profile".into(),
+                            );
+                            return;
+                        }
+
+                        let description = state
+                            .color_management_state()
+                            .inner
+                            .lock()
+                            .unwrap()
+                            .intern(ImageDescriptionContents::Icc { data: bytes.into() });
+                        let id = description.id();
+                        let instance = data_init.init(
+                            image_description,
+                            ImageDescriptionUserData {
+                                description,
+                                allow_info: false,
+                            },
                         );
-                        return;
+                        send_ready(&instance, id);
                     }
-                };
-
-                let icc_bytes = match &contents {
-                    ImageDescriptionContents::Icc { data } => data.clone(),
-                    _ => unreachable!("IccBuilder only produces Icc contents"),
-                };
-
-                if !state.verify_icc(&icc_bytes) {
-                    let failed = data_init.init(image_description, GlobalData);
-                    failed.failed(
-                        wp_image_description_v1::Cause::Unsupported,
-                        "compositor rejected ICC profile".into(),
-                    );
-                    return;
+                    // Background read: the description starts out pending and
+                    // is completed by `ColorManagementState::flush_pending`
+                    // (or right here, if the reader already finished).
+                    super::IccSource::Reading(job) => {
+                        let instance =
+                            data_init.init(image_description, IccImageDescriptionUserData::pending());
+                        *job.description.lock().unwrap() = Some(instance.downgrade());
+                        let done = matches!(&*job.state.lock().unwrap(), super::IccJobState::Done(_));
+                        if done {
+                            super::complete_icc_job(state, &job);
+                        }
+                    }
                 }
-
-                let description = state
-                    .color_management_state()
-                    .inner
-                    .lock()
-                    .unwrap()
-                    .intern(contents);
-                let id = description.id();
-                let instance = data_init.init(
-                    image_description,
-                    ImageDescriptionUserData {
-                        description,
-                        allow_info: false,
-                    },
-                );
-                send_ready(&instance, id);
             }
             _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wp_image_description_v1 (pending / background-read ICC variant)
+// ---------------------------------------------------------------------------
+
+impl<D> Dispatch2<WpImageDescriptionV1, D> for IccImageDescriptionUserData
+where
+    D: ColorManagementHandler + 'static,
+{
+    fn request(
+        &self,
+        _state: &mut D,
+        _client: &Client,
+        resource: &WpImageDescriptionV1,
+        request: wp_image_description_v1::Request,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, D>,
+    ) {
+        match request {
+            wp_image_description_v1::Request::Destroy => {}
+            wp_image_description_v1::Request::GetInformation { .. } => {
+                // ICC-creator descriptions never allow get_information (spec:
+                // "The resulting image description object does not allow
+                // get_information request."). Posting the error kills the
+                // client, so the uninitialised new_id is acceptable to the
+                // backend — same pattern as the manager's unsupported arms.
+                resource.post_error(
+                    wp_image_description_v1::Error::NoInformation,
+                    "get_information is not allowed on this image description object",
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(&self, state: &mut D, _client: ClientId, _resource: &WpImageDescriptionV1) {
+        if let super::IccDescriptionState::Ready(description) = &*self.state.lock().unwrap() {
+            super::drop_description(state.color_management_state(), &description.0);
         }
     }
 }
@@ -1086,40 +1159,6 @@ pub(super) fn emit_description_info(info: &WpImageDescriptionInfoV1, description
             error!("ImageDescriptionInfo: Windows-scRGB info emission not implemented");
         }
     }
-}
-
-fn read_icc_file(fd: std::os::fd::OwnedFd, offset: u32, length: u32) -> Result<Vec<u8>, std::io::Error> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let file = std::fs::File::from(fd);
-
-    // The fd comes straight from the client, and this read happens on the
-    // compositor's event-loop thread. Refuse anything that is not a regular
-    // file whose size covers the requested window: pipes, sockets, and
-    // char devices can block `read` indefinitely, freezing the whole
-    // compositor. (A hostile userspace filesystem can still stall a regular
-    // file — fully defending against that needs the read moved off-thread —
-    // but this closes off every fd type that blocks by design.)
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "ICC profile fd is not a regular file",
-        ));
-    }
-    let end = offset as u64 + length as u64;
-    if metadata.len() < end {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "ICC profile fd is smaller than offset + length",
-        ));
-    }
-
-    let mut file = file;
-    file.seek(SeekFrom::Start(offset as u64))?;
-    let mut buf = vec![0u8; length as usize];
-    file.read_exact(&mut buf)?;
-    Ok(buf)
 }
 
 /// Materialise ICC bytes as a file descriptor for `wp_image_description_info_v1.icc_file`.
