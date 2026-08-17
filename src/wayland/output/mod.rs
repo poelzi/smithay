@@ -259,6 +259,25 @@ impl Output {
         }
     }
 
+    /// Send `wl_output.done` to every bound [`wl_output`](WlOutput) instance.
+    ///
+    /// Protocol extensions whose output-related events must be followed by a
+    /// `wl_output.done` (for example
+    /// `wp_color_management_output_v1.image_description_changed`) use this to
+    /// close their event group. Instances below version 2 (which lack the
+    /// event) are skipped.
+    pub fn send_done(&self) {
+        let inner = self.inner.0.lock().unwrap();
+        for output in &inner.instances {
+            let Ok(output) = output.upgrade() else {
+                continue;
+            };
+            if output.version() >= 2 {
+                output.done();
+            }
+        }
+    }
+
     /// Check is given [`wl_output`](WlOutput) instance is managed by this [`Output`].
     pub fn owns(&self, output: &WlOutput) -> bool {
         self.inner

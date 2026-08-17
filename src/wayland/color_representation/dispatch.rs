@@ -55,13 +55,11 @@ where
                     states
                         .data_map
                         .insert_if_missing_threadsafe(ColorRepresentationSurfaceData::default);
-                    let data = states.data_map.get::<ColorRepresentationSurfaceData>().unwrap();
-                    if data.is_attached() {
-                        true
-                    } else {
-                        data.set_attached(true);
-                        false
-                    }
+                    states
+                        .data_map
+                        .get::<ColorRepresentationSurfaceData>()
+                        .unwrap()
+                        .is_attached()
                 });
 
                 if already_attached {
@@ -72,7 +70,15 @@ where
                     return;
                 }
 
-                data_init.init(id, ColorRepresentationSurfaceUserData::new(&surface));
+                let resource = data_init.init(id, ColorRepresentationSurfaceUserData::new(&surface));
+                let hook_needed = compositor::with_states(&surface, |states| {
+                    let data = states.data_map.get::<ColorRepresentationSurfaceData>().unwrap();
+                    data.set_attached(Some(&resource));
+                    data.hook_needed()
+                });
+                if hook_needed {
+                    compositor::add_pre_commit_hook::<D, _>(&surface, pixel_format_pre_commit_hook);
+                }
             }
             _ => {}
         }
@@ -104,7 +110,7 @@ where
                 if let Some(surface) = surface {
                     compositor::with_states(&surface, |states| {
                         if let Some(data) = states.data_map.get::<ColorRepresentationSurfaceData>() {
-                            data.set_attached(false);
+                            data.set_attached(None);
                         }
                         let mut cached = states.cached_state.get::<ColorRepresentationSurfaceCachedState>();
                         *cached.pending() = ColorRepresentationSurfaceCachedState::default();
@@ -199,9 +205,127 @@ where
         if let Some(surface) = self.surface() {
             compositor::with_states(&surface, |states| {
                 if let Some(data) = states.data_map.get::<ColorRepresentationSurfaceData>() {
-                    data.set_attached(false);
+                    data.set_attached(None);
                 }
             });
         }
     }
+}
+
+/// The fourcc formats that carry YCbCr samples; everything else is treated as
+/// RGB-like for the `pixel_format` compatibility check.
+fn is_ycbcr_format(fourcc: crate::backend::allocator::Fourcc) -> bool {
+    use crate::backend::allocator::Fourcc::*;
+    matches!(
+        fourcc,
+        Ayuv | Nv12
+            | Nv15
+            | Nv16
+            | Nv21
+            | Nv24
+            | Nv42
+            | Nv61
+            | P010
+            | P012
+            | P016
+            | P210
+            | Q401
+            | Q410
+            | Uyvy
+            | Vuy101010
+            | Vuy888
+            | Vyuy
+            | X0l0
+            | X0l2
+            | Xvyu2101010
+            | Xvyu12_16161616
+            | Xvyu16161616
+            | Xyuv8888
+            | Y0l0
+            | Y0l2
+            | Y210
+            | Y212
+            | Y216
+            | Y410
+            | Y412
+            | Y416
+            | Yuv410
+            | Yuv411
+            | Yuv420
+            | Yuv420_8bit
+            | Yuv420_10bit
+            | Yuv422
+            | Yuv444
+            | Yuyv
+            | Yvu410
+            | Yvu411
+            | Yvu420
+            | Yvu422
+            | Yvu444
+            | Yvyu
+    )
+}
+
+/// The fourcc of the buffer newly attached in this commit's pending state, if
+/// it can be determined without a renderer.
+fn pending_buffer_fourcc(
+    states: &crate::wayland::compositor::SurfaceData,
+) -> Option<crate::backend::allocator::Fourcc> {
+    use crate::backend::allocator::Buffer as _;
+    use crate::wayland::compositor::{BufferAssignment, SurfaceAttributes};
+
+    let mut guard = states.cached_state.get::<SurfaceAttributes>();
+    let Some(BufferAssignment::NewBuffer(buffer)) = guard.pending().buffer.as_ref() else {
+        return None;
+    };
+
+    if let Ok(dmabuf) = crate::wayland::dmabuf::get_dmabuf(buffer) {
+        return Some(dmabuf.format().code);
+    }
+    crate::wayland::shm::with_buffer_contents(buffer, |_, _, data| data.format)
+        .ok()
+        .and_then(crate::wayland::shm::shm_format_to_fourcc)
+}
+
+/// Commit-time validation required by the spec: non-identity coefficients are
+/// only compatible with YCbCr pixel formats, and violations raise the
+/// `pixel_format` protocol error when the state is applied.
+fn pixel_format_pre_commit_hook<D: 'static>(
+    _state: &mut D,
+    _dh: &DisplayHandle,
+    surface: &wayland_server::protocol::wl_surface::WlSurface,
+) {
+    compositor::with_states(surface, |states| {
+        let Some(data) = states.data_map.get::<ColorRepresentationSurfaceData>() else {
+            return;
+        };
+        let Some(resource) = data.resource() else {
+            return;
+        };
+
+        let pending = *states
+            .cached_state
+            .get::<ColorRepresentationSurfaceCachedState>()
+            .pending();
+        let Some((coefficients, _)) = pending.coefficients_and_range() else {
+            return;
+        };
+        if matches!(
+            coefficients,
+            wayland_protocols::wp::color_representation::v1::server::wp_color_representation_surface_v1::Coefficients::Identity
+        ) {
+            return;
+        }
+
+        // Buffers whose format we cannot inspect (EGL wl_buffers, or commits
+        // that do not attach a new buffer) are given the benefit of the doubt.
+        if let Some(fourcc) = pending_buffer_fourcc(states)
+            && !is_ycbcr_format(fourcc)
+        {
+            resource.post_error(
+                wp_color_representation_surface_v1::Error::PixelFormat,
+                format!("coefficients {coefficients:?} are incompatible with pixel format {fourcc:?}"),
+            );
+        }
+    });
 }

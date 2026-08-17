@@ -126,6 +126,36 @@ impl ColorRepresentationSurfaceCachedState {
     pub fn chroma_location(&self) -> Option<ChromaLocation> {
         self.chroma_location
     }
+
+    /// The committed coefficients + range mapped to the renderer-facing
+    /// [`ColorEncoding`](crate::utils::color::ColorEncoding) /
+    /// [`ColorRange`](crate::utils::color::ColorRange) pair, if any.
+    ///
+    /// Coefficient sets without a dedicated renderer path are mapped to the
+    /// closest match ([`Coefficients::Fcc`] / [`Coefficients::Smpte240`] to
+    /// BT.601, [`Coefficients::Bt2020Cl`] / [`Coefficients::Ictcp`] to
+    /// BT.2020); unknown future values conservatively to RGB.
+    pub fn render_encoding_and_range(
+        &self,
+    ) -> Option<(crate::utils::color::ColorEncoding, crate::utils::color::ColorRange)> {
+        use crate::utils::color as rc;
+        self.coefficients_and_range.map(|(coefficients, range)| {
+            let encoding = match coefficients {
+                Coefficients::Identity => rc::ColorEncoding::Rgb,
+                Coefficients::Bt709 => rc::ColorEncoding::Bt709,
+                Coefficients::Bt601 | Coefficients::Fcc | Coefficients::Smpte240 => rc::ColorEncoding::Bt601,
+                Coefficients::Bt2020 | Coefficients::Bt2020Cl | Coefficients::Ictcp => {
+                    rc::ColorEncoding::Bt2020
+                }
+                _ => rc::ColorEncoding::Rgb,
+            };
+            let range = match range {
+                Range::Limited => rc::ColorRange::Limited,
+                _ => rc::ColorRange::Full,
+            };
+            (encoding, range)
+        })
+    }
 }
 
 impl Cacheable for ColorRepresentationSurfaceCachedState {
@@ -143,15 +173,36 @@ impl Cacheable for ColorRepresentationSurfaceCachedState {
 #[derive(Debug, Default)]
 pub(crate) struct ColorRepresentationSurfaceData {
     is_resource_attached: AtomicBool,
+    /// Whether the commit-time `pixel_format` validation hook was installed.
+    /// Hooks cannot be removed piecemeal, so it is added once per surface and
+    /// stays inert while no resource is attached.
+    hook_added: AtomicBool,
+    /// The live resource, so the pre-commit hook can raise `pixel_format`.
+    resource: Mutex<Option<Weak<WpColorRepresentationSurfaceV1>>>,
 }
 
 impl ColorRepresentationSurfaceData {
-    pub(crate) fn set_attached(&self, attached: bool) {
-        self.is_resource_attached.store(attached, Ordering::Release);
+    pub(crate) fn set_attached(&self, resource: Option<&WpColorRepresentationSurfaceV1>) {
+        self.is_resource_attached.store(resource.is_some(), Ordering::Release);
+        *self.resource.lock().unwrap() = resource.map(|resource| resource.downgrade());
     }
 
     pub(crate) fn is_attached(&self) -> bool {
         self.is_resource_attached.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` exactly once per surface: when the pre-commit hook still
+    /// has to be installed.
+    pub(crate) fn hook_needed(&self) -> bool {
+        !self.hook_added.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn resource(&self) -> Option<WpColorRepresentationSurfaceV1> {
+        self.resource
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|weak| weak.upgrade().ok())
     }
 }
 
