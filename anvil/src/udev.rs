@@ -85,6 +85,7 @@ use smithay::{
     },
     utils::{DeviceFd, IsAlive, Logical, Monotonic, Point, Scale, Time, Transform},
     wayland::{
+        color_management::ColorManagementState,
         compositor,
         dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
         drm_lease::{
@@ -534,6 +535,11 @@ pub fn run_udev() {
      * And run our loop
      */
 
+    // Wake the loop when a background ICC read completes, so flush_pending
+    // (below) sends the resulting ready/failed events promptly.
+    let signal = event_loop.get_signal();
+    state.color_management_state.set_waker(move || signal.wakeup());
+
     while state.running.load(Ordering::SeqCst) {
         let result = event_loop.dispatch(Some(Duration::from_millis(16)), &mut state);
         if result.is_err() {
@@ -541,6 +547,9 @@ pub fn run_udev() {
         } else {
             state.space.refresh();
             state.popups.cleanup();
+            // Completes background ICC reads even when the iteration was
+            // triggered by the waker rather than display activity.
+            ColorManagementState::flush_pending(&mut state);
             display_handle.flush_clients().unwrap();
         }
     }

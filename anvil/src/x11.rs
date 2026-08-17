@@ -42,6 +42,7 @@ use smithay::{
     },
     utils::{DeviceFd, IsAlive, Scale},
     wayland::{
+        color_management::ColorManagementState,
         compositor,
         dmabuf::{
             DmabufFeedback, DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier,
@@ -292,6 +293,11 @@ pub fn run_x11() {
 
     info!("Initialization completed, starting the main loop.");
 
+    // Wake the loop when a background ICC read completes, so flush_pending
+    // (below) sends the resulting ready/failed events promptly.
+    let signal = event_loop.get_signal();
+    state.color_management_state.set_waker(move || signal.wakeup());
+
     let mut pointer_element = PointerElement::default();
 
     while state.running.load(Ordering::SeqCst) {
@@ -488,6 +494,9 @@ pub fn run_x11() {
         } else {
             state.space.refresh();
             state.popups.cleanup();
+            // Completes background ICC reads even when the iteration was
+            // triggered by the waker rather than display activity.
+            ColorManagementState::flush_pending(&mut state);
             display_handle.flush_clients().unwrap();
         }
     }
