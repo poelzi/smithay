@@ -38,6 +38,7 @@ impl GlesTexture {
             y_inverted: false,
             size,
             egl_images: None,
+            egl_color_hints: None,
             destruction_callback_sender: renderer.gles_cleanup().sender.clone(),
             color: RwLock::new(ColorMetadata::default()),
         }))
@@ -177,6 +178,12 @@ pub(super) struct GlesTextureInternal {
     pub(super) y_inverted: bool,
     pub(super) size: Size<i32, BufferCoord>,
     pub(super) egl_images: Option<Vec<EGLImage>>,
+    /// The YCbCr hints the backing EGLImage was created with (see
+    /// [`crate::backend::egl::EGLDisplay::create_image_from_dmabuf_with_hints`]).
+    /// `None` for textures without an EGLImage or ones imported without hints.
+    /// The dmabuf import cache compares against this so a change in the
+    /// surface's color-representation state re-creates the image.
+    pub(super) egl_color_hints: Option<(rc::ColorEncoding, rc::ColorRange)>,
     pub(super) destruction_callback_sender: Sender<CleanupResource>,
     // Phase 4 color metadata. Wrapped in an RwLock so
     // `WaylandSurfaceRenderElement::draw` can update it per frame without

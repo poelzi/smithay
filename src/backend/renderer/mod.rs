@@ -704,12 +704,22 @@ pub trait ImportDmaWl: ImportDma {
     fn import_dma_buffer(
         &mut self,
         buffer: &wl_buffer::WlBuffer,
-        _surface: Option<&crate::wayland::compositor::SurfaceData>,
+        surface: Option<&crate::wayland::compositor::SurfaceData>,
         damage: &[Rectangle<i32, BufferCoord>],
     ) -> Result<Self::TextureId, Self::Error> {
         let dmabuf = crate::wayland::dmabuf::get_dmabuf(buffer)
             .expect("import_dma_buffer without checking buffer type?");
-        self.import_dmabuf(dmabuf, Some(damage))
+        // Forward the surface's committed `wp_color_representation_v1` state so
+        // implicit YUV conversion stages (EGL dmabuf import) decode with the
+        // client's matrix and range instead of the BT.601-narrow default.
+        let yuv_hints = surface.and_then(|surface| {
+            surface
+                .cached_state
+                .get::<crate::wayland::color_representation::ColorRepresentationSurfaceCachedState>()
+                .current()
+                .render_encoding_and_range()
+        });
+        self.import_dmabuf_with_color_hints(dmabuf, Some(damage), yuv_hints)
     }
 }
 
@@ -741,6 +751,24 @@ pub trait ImportDma: Renderer {
         dmabuf: &Dmabuf,
         damage: Option<&[Rectangle<i32, BufferCoord>]>,
     ) -> Result<Self::TextureId, Self::Error>;
+
+    /// Import a given raw dmabuf into the renderer, hinting the YCbCr matrix
+    /// coefficients and quantization range of the buffer contents.
+    ///
+    /// Backends whose import path performs an implicit YUV → RGB conversion
+    /// (e.g. EGL dmabuf import, which defaults to BT.601 narrow range) should
+    /// override this and configure that conversion from the hints. The default
+    /// implementation ignores the hints and behaves like
+    /// [`ImportDma::import_dmabuf`].
+    fn import_dmabuf_with_color_hints(
+        &mut self,
+        dmabuf: &Dmabuf,
+        damage: Option<&[Rectangle<i32, BufferCoord>]>,
+        yuv_hints: Option<(color::ColorEncoding, color::ColorRange)>,
+    ) -> Result<Self::TextureId, Self::Error> {
+        let _ = yuv_hints;
+        self.import_dmabuf(dmabuf, damage)
+    }
 }
 
 // TODO: Replace this with a trait_alias, once that is stabilized.

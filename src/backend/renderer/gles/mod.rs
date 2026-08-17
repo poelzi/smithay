@@ -953,6 +953,7 @@ impl ImportMemWl for GlesRenderer {
                             y_inverted: false,
                             size: (width, height).into(),
                             egl_images: None,
+                            egl_color_hints: None,
                             destruction_callback_sender: self.gles_cleanup().sender.clone(),
                             color: std::sync::RwLock::new(Default::default()),
                         });
@@ -1124,6 +1125,7 @@ impl ImportMem for GlesRenderer {
                 y_inverted: flipped,
                 size,
                 egl_images: None,
+                egl_color_hints: None,
                 destruction_callback_sender: self.gles_cleanup().sender.clone(),
                 color: std::sync::RwLock::new(Default::default()),
             }
@@ -1270,6 +1272,7 @@ impl ImportEgl for GlesRenderer {
             y_inverted: egl.y_inverted,
             size: egl.size,
             egl_images: Some(egl.into_images()),
+            egl_color_hints: None,
             destruction_callback_sender: self.gles_cleanup().sender.clone(),
             color: std::sync::RwLock::new(Default::default()),
         }));
@@ -1284,49 +1287,69 @@ impl ImportDma for GlesRenderer {
     fn import_dmabuf(
         &mut self,
         buffer: &Dmabuf,
+        damage: Option<&[Rectangle<i32, BufferCoord>]>,
+    ) -> Result<GlesTexture, GlesError> {
+        self.import_dmabuf_with_color_hints(buffer, damage, None)
+    }
+
+    fn import_dmabuf_with_color_hints(
+        &mut self,
+        buffer: &Dmabuf,
         _damage: Option<&[Rectangle<i32, BufferCoord>]>,
+        yuv_hints: Option<(
+            crate::utils::color::ColorEncoding,
+            crate::utils::color::ColorRange,
+        )>,
     ) -> Result<GlesTexture, GlesError> {
         use crate::backend::allocator::Buffer;
         if !self.extensions.iter().any(|ext| ext == "GL_OES_EGL_image") {
             return Err(GlesError::GLExtensionNotSupported(&["GL_OES_EGL_image"]));
         }
 
-        self.existing_dmabuf_texture(buffer)?.map(Ok).unwrap_or_else(|| {
-            let is_external = !self.egl.dmabuf_render_formats().contains(&buffer.format());
-            let image = self
-                .egl
-                .display()
-                .create_image_from_dmabuf(buffer)
-                .map_err(GlesError::BindBufferEGLError)?;
+        // RGB hints carry no information for the EGL import; normalize them
+        // away so cached RGB imports are not invalidated.
+        let yuv_hints =
+            yuv_hints.filter(|(encoding, _)| *encoding != crate::utils::color::ColorEncoding::Rgb);
 
-            let tex = match self.import_egl_image(image, is_external, None) {
-                Ok(tex) => tex,
-                Err(err) => {
-                    unsafe {
-                        ffi_egl::DestroyImageKHR(**self.egl.display().get_display_handle(), image);
+        self.existing_dmabuf_texture(buffer, yuv_hints)?
+            .map(Ok)
+            .unwrap_or_else(|| {
+                let is_external = !self.egl.dmabuf_render_formats().contains(&buffer.format());
+                let image = self
+                    .egl
+                    .display()
+                    .create_image_from_dmabuf_with_hints(buffer, yuv_hints)
+                    .map_err(GlesError::BindBufferEGLError)?;
+
+                let tex = match self.import_egl_image(image, is_external, None) {
+                    Ok(tex) => tex,
+                    Err(err) => {
+                        unsafe {
+                            ffi_egl::DestroyImageKHR(**self.egl.display().get_display_handle(), image);
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
-                }
-            };
-            let format = fourcc_to_gl_formats(buffer.format().code)
-                .map(|(internal, _, _)| internal)
-                .unwrap_or(ffi::RGBA8);
-            let has_alpha = has_alpha(buffer.format().code);
-            let texture = GlesTexture(Arc::new(GlesTextureInternal {
-                texture: tex,
-                sync: RwLock::default(),
-                format: Some(format),
-                has_alpha,
-                is_external,
-                y_inverted: buffer.y_inverted(),
-                size: buffer.size(),
-                egl_images: Some(vec![image]),
-                destruction_callback_sender: self.gles_cleanup().sender.clone(),
-                color: std::sync::RwLock::new(Default::default()),
-            }));
-            self.dmabuf_cache.insert(buffer.weak(), texture.clone());
-            Ok(texture)
-        })
+                };
+                let format = fourcc_to_gl_formats(buffer.format().code)
+                    .map(|(internal, _, _)| internal)
+                    .unwrap_or(ffi::RGBA8);
+                let has_alpha = has_alpha(buffer.format().code);
+                let texture = GlesTexture(Arc::new(GlesTextureInternal {
+                    texture: tex,
+                    sync: RwLock::default(),
+                    format: Some(format),
+                    has_alpha,
+                    is_external,
+                    y_inverted: buffer.y_inverted(),
+                    size: buffer.size(),
+                    egl_images: Some(vec![image]),
+                    egl_color_hints: yuv_hints,
+                    destruction_callback_sender: self.gles_cleanup().sender.clone(),
+                    color: std::sync::RwLock::new(Default::default()),
+                }));
+                self.dmabuf_cache.insert(buffer.weak(), texture.clone());
+                Ok(texture)
+            })
     }
 
     fn dmabuf_formats(&self) -> FormatSet {
@@ -1343,10 +1366,23 @@ impl ImportDmaWl for GlesRenderer {}
 
 impl GlesRenderer {
     #[profiling::function]
-    fn existing_dmabuf_texture(&self, buffer: &Dmabuf) -> Result<Option<GlesTexture>, GlesError> {
+    fn existing_dmabuf_texture(
+        &self,
+        buffer: &Dmabuf,
+        yuv_hints: Option<(
+            crate::utils::color::ColorEncoding,
+            crate::utils::color::ColorRange,
+        )>,
+    ) -> Result<Option<GlesTexture>, GlesError> {
         let Some(texture) = self.dmabuf_cache.get(&buffer.weak()) else {
             return Ok(None);
         };
+
+        // The YCbCr hints are baked into the EGLImage at creation time; if the
+        // surface's color-representation state changed, re-import the buffer.
+        if texture.0.egl_color_hints != yuv_hints {
+            return Ok(None);
+        }
 
         trace!("Re-using texture {:?} for {:?}", texture.0.texture, buffer);
         if let Some(egl_images) = texture.0.egl_images.as_ref() {
@@ -2994,20 +3030,12 @@ impl GlesFrame<'_, '_> {
         } else {
             (texture_color.color_encoding, texture_color.color_range)
         };
-        let color_key = crate::backend::renderer::gles::shaders::color::ColorVariantKey::derive(
-            &texture_color.image_description,
-            &self.output_image_description,
-            color_encoding,
-            color_range,
-        );
-        let tone_map_params = crate::backend::renderer::gles::shaders::color::ColorVariantKey::tone_map_params(
-            &texture_color.image_description,
-            &self.output_image_description,
-        );
-        let luminance_scale =
-            crate::backend::renderer::gles::shaders::color::ColorVariantKey::luminance_scale(
+        let (color_key, luminance_scale, tone_map_params) =
+            crate::backend::renderer::gles::shaders::color::ColorVariantKey::derive_with_params(
                 &texture_color.image_description,
                 &self.output_image_description,
+                color_encoding,
+                color_range,
             );
         let primary_matrix = crate::backend::renderer::gles::shaders::color::primary_matrix(
             &texture_color.image_description.primaries,
@@ -3065,32 +3093,21 @@ impl GlesFrame<'_, '_> {
             );
             gl.Uniform1f(program.uniform_alpha, alpha);
 
-            // Phase 4b: upload the luminance-scale uniform for color-convert
-            // variants. Identity variants don't include the uniform in the
-            // shader source so its location will be -1 and GL silently
-            // ignores the Uniform1f call — no branch needed.
-            let luminance_scale_loc = gl.GetUniformLocation(
-                program.program,
-                c"color_luminance_scale".as_ptr() as *const ffi::types::GLchar,
-            );
-            if luminance_scale_loc != -1 {
-                gl.Uniform1f(luminance_scale_loc, luminance_scale);
-            }
+            // Phase 4b: upload the color-conversion uniforms. The locations are
+            // resolved once at program link time; identity variants don't
+            // declare them in the shader source, so their location is -1 and GL
+            // silently ignores the calls — no branch needed.
+            gl.Uniform1f(program.uniform_color_luminance_scale, luminance_scale);
             if let Some(params) = tone_map_params {
-                let tonemap_loc = gl.GetUniformLocation(
-                    program.program,
-                    c"color_tonemap".as_ptr() as *const ffi::types::GLchar,
-                );
-                if tonemap_loc != -1 {
-                    gl.Uniform3f(tonemap_loc, params[0], params[1], params[2]);
-                }
+                gl.Uniform3f(program.uniform_color_tonemap, params[0], params[1], params[2]);
             }
-            let primary_matrix_loc = gl.GetUniformLocation(
-                program.program,
-                c"color_primary_matrix".as_ptr() as *const ffi::types::GLchar,
-            );
-            if primary_matrix_loc != -1 {
-                gl.UniformMatrix3fv(primary_matrix_loc, 1, ffi::FALSE, primary_matrix_uniform.as_ptr());
+            if program.uniform_color_primary_matrix != -1 {
+                gl.UniformMatrix3fv(
+                    program.uniform_color_primary_matrix,
+                    1,
+                    ffi::FALSE,
+                    primary_matrix_uniform.as_ptr(),
+                );
             }
 
             if !self.renderer.debug_flags.is_empty() {

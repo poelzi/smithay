@@ -741,9 +741,32 @@ impl EGLDisplay {
     }
 
     /// Imports a [`Dmabuf`] as an [`EGLImage`]
-    #[instrument(level = "trace", skip(self), parent = &self.span, err)]
     #[profiling::function]
     pub fn create_image_from_dmabuf(&self, dmabuf: &Dmabuf) -> Result<EGLImage, Error> {
+        self.create_image_from_dmabuf_with_hints(dmabuf, None)
+    }
+
+    /// Imports a [`Dmabuf`] as an [`EGLImage`], optionally passing YCbCr
+    /// interpretation hints from `EGL_EXT_image_dma_buf_import`.
+    ///
+    /// Without hints, the extension specifies that drivers decode YUV buffers
+    /// with BT.601 matrix coefficients and narrow (limited) quantization range.
+    /// A compositor that learned the real coefficients and range — e.g. through
+    /// `wp_color_representation_v1` — should pass them here so the driver's
+    /// implicit YUV → RGB conversion uses the right matrix.
+    ///
+    /// The hints only apply to YUV formats; `ColorEncoding::Rgb` hints are
+    /// ignored (some drivers reject the attributes on RGB formats).
+    #[instrument(level = "trace", skip(self), parent = &self.span, err)]
+    #[profiling::function]
+    pub fn create_image_from_dmabuf_with_hints(
+        &self,
+        dmabuf: &Dmabuf,
+        yuv_hints: Option<(
+            crate::utils::color::ColorEncoding,
+            crate::utils::color::ColorRange,
+        )>,
+    ) -> Result<EGLImage, Error> {
         if !self.extensions.has_image_base && !self.extensions.has_import_dmabuf {
             return Err(Error::EglExtensionNotSupported(&[
                 "EGL_KHR_image_base",
@@ -821,6 +844,38 @@ impl EGLDisplay {
                     names[i][4] as i32,
                     (Into::<u64>::into(format.modifier) >> 32) as i32,
                 ])
+            }
+        }
+
+        // EGL_EXT_image_dma_buf_import YUV interpretation hints. Not part of
+        // the generated bindings, values from the extension spec.
+        const EGL_YUV_COLOR_SPACE_HINT_EXT: i32 = 0x327B;
+        const EGL_SAMPLE_RANGE_HINT_EXT: i32 = 0x327C;
+        const EGL_ITU_REC601_EXT: i32 = 0x327F;
+        const EGL_ITU_REC709_EXT: i32 = 0x3280;
+        const EGL_ITU_REC2020_EXT: i32 = 0x3281;
+        const EGL_YUV_FULL_RANGE_EXT: i32 = 0x3282;
+        const EGL_YUV_NARROW_RANGE_EXT: i32 = 0x3283;
+
+        if let Some((encoding, range)) = yuv_hints {
+            use crate::utils::color::{ColorEncoding, ColorRange};
+            let color_space = match encoding {
+                ColorEncoding::Rgb => None,
+                ColorEncoding::Bt601 => Some(EGL_ITU_REC601_EXT),
+                ColorEncoding::Bt709 => Some(EGL_ITU_REC709_EXT),
+                ColorEncoding::Bt2020 => Some(EGL_ITU_REC2020_EXT),
+            };
+            if let Some(color_space) = color_space {
+                let sample_range = match range {
+                    ColorRange::Full => EGL_YUV_FULL_RANGE_EXT,
+                    ColorRange::Limited => EGL_YUV_NARROW_RANGE_EXT,
+                };
+                out.extend([
+                    EGL_YUV_COLOR_SPACE_HINT_EXT,
+                    color_space,
+                    EGL_SAMPLE_RANGE_HINT_EXT,
+                    sample_range,
+                ]);
             }
         }
 
