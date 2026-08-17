@@ -411,8 +411,11 @@ impl ColorVariantKey {
     ) -> Option<[f32; 3]> {
         use crate::utils::color::TransferFunction;
 
-        // The curve is defined on a PQ signal, so it only applies to a PQ destination.
-        if dst.transfer_function != TransferFunction::St2084Pq {
+        // BT.2390 operates in the PQ domain. The shader converts the decoded
+        // source back to PQ around the curve before applying destination
+        // luminance scaling and its OETF, so PQ content can be mapped to both
+        // HDR and SDR destinations.
+        if src.transfer_function != TransferFunction::St2084Pq {
             return None;
         }
 
@@ -420,6 +423,7 @@ impl ColorVariantKey {
             .mastering_display
             .map(|m| m.luminance.max)
             .or(src.max_cll)
+            .or(src.luminance.map(|l| l.max))
             .filter(|v| *v > 0.0)?;
         let dst_lum = dst.luminance?;
         if dst_lum.max <= 0.0 || src_peak <= dst_lum.max {
@@ -791,7 +795,20 @@ mod tests {
         let q = ColorVariantKey::tone_map_params(&mastered, &dst).expect("should tone map");
         assert!(q[0] > p[0], "mastering peak should take precedence");
 
-        // An SDR destination never gets the PQ curve.
-        assert!(ColorVariantKey::tone_map_params(&brighter, &ImageDescription::SRGB).is_none());
+        // SDR still needs the PQ-domain roll-off before its destination OETF.
+        let sdr = ColorVariantKey::tone_map_params(&brighter, &ImageDescription::SRGB)
+            .expect("PQ highlights should be mapped into the SDR range");
+        assert!(sdr[2] < sdr[1] && sdr[1] < sdr[0]);
+
+        assert!(
+            ColorVariantKey::tone_map_params(&ImageDescription::HDR10, &ImageDescription::SRGB)
+                .is_some(),
+            "the source color volume peak must be used when content metadata is absent"
+        );
+
+        // Non-PQ sources need a different absolute-light normalization.
+        let mut gamma = brighter;
+        gamma.transfer_function = TransferFunction::Gamma22;
+        assert!(ColorVariantKey::tone_map_params(&gamma, &dst).is_none());
     }
 }

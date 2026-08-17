@@ -70,6 +70,13 @@ void main() {
         color.rgb = color_primary_matrix * color.rgb;
     #endif
 
+    #if defined(TONE_MAP)
+        // BT.2390 is defined on a PQ signal. Run it in that domain while
+        // values still use PQ's absolute 10,000 cd/m² normalization, then
+        // return to linear light before destination scaling and encoding.
+        color.rgb = color_eotf_pq(color_tonemap_bt2390(color_oetf_pq(color.rgb), color_tonemap));
+    #endif
+
     // Luminance scale between source and destination reference white.
     color.rgb *= color_luminance_scale;
 
@@ -88,11 +95,6 @@ void main() {
         color.rgb = color_oetf_hlg(color.rgb);
     #endif
 
-    #if defined(TONE_MAP)
-        // Roll content mastered above the display's peak back into range instead of
-        // letting it clip. Operates on the encoded signal, per BT.2390.
-        color.rgb = color_tonemap_bt2390(color.rgb, color_tonemap);
-    #endif
 #endif  // COLOR_CONVERT
 
 #if defined(NO_ALPHA)
