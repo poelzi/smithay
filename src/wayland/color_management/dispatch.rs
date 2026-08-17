@@ -233,32 +233,23 @@ where
                     return;
                 };
 
-                let description = _state.output_image_description(&output);
-
-                match description {
-                    Some(description) => {
-                        let id = description.id();
-                        let instance = data_init.init(
-                            image_description,
-                            ImageDescriptionUserData {
-                                description,
-                                allow_info: true,
-                            },
-                        );
-                        send_ready(&instance, id);
-                    }
-                    None => {
-                        // Spec: compositor must always have an image description
-                        // for every output. If the compositor hasn't set one yet,
-                        // fail gracefully — clients will retry on the next
-                        // image_description_changed event.
-                        let desc = data_init.init(image_description, GlobalData);
-                        desc.failed(
-                            wp_image_description_v1::Cause::Unsupported,
-                            "output does not have an image description configured yet".into(),
-                        );
-                    }
-                }
+                // Every output has an implicit sRGB description until the
+                // compositor configures something else. The protocol requires
+                // this request to produce a ready description immediately.
+                let description = _state.output_image_description(&output).unwrap_or_else(|| {
+                    _state
+                        .color_management_state()
+                        .image_description_from_render_description(crate::utils::color::ImageDescription::SRGB)
+                });
+                let id = description.id();
+                let instance = data_init.init(
+                    image_description,
+                    ImageDescriptionUserData {
+                        description,
+                        allow_info: true,
+                    },
+                );
+                send_ready(&instance, id);
             }
             _ => {}
         }
