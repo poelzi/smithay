@@ -2981,9 +2981,12 @@ impl GlesFrame<'_, '_> {
         // cheap `Arc::clone` of the eager variants; non-identity keys
         // lazy-compile on first use and cache thereafter.
         let texture_color = *tex.0.color.read().unwrap();
-        // External-OES samplers already convert YUV to RGB in the driver, so applying the
-        // YCbCr matrix again would convert twice.
-        let (color_encoding, color_range) = if tex.0.is_external {
+        // EGL exposes a sampled EGLImage as RGB for both sampler2D and
+        // samplerExternalOES imports. Applying the buffer's YCbCr matrix after
+        // that implicit conversion would convert it a second time. Only raw
+        // GL textures (which have no backing EGLImage) may still carry YCbCr
+        // samples for the shader to decode.
+        let (color_encoding, color_range) = if tex.0.egl_images.is_some() {
             (
                 crate::utils::color::ColorEncoding::Rgb,
                 crate::utils::color::ColorRange::Full,
