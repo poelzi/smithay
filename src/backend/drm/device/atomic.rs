@@ -28,9 +28,42 @@ pub struct PropMapping {
     pub connectors: HashMap<connector::Handle, HashMap<String, property::Handle>>,
     pub crtcs: HashMap<crtc::Handle, HashMap<String, property::Handle>>,
     pub planes: HashMap<plane::Handle, HashMap<String, property::Handle>>,
+    /// Memoized raw values of string-enum properties, keyed by property handle
+    /// and value name. Resolving one takes a `get_property` ioctl, and the
+    /// plane `COLOR_ENCODING` / `COLOR_RANGE` values are needed on every
+    /// atomic commit. Shared across clones via `Arc`.
+    enum_values: Arc<std::sync::Mutex<HashMap<(property::Handle, &'static str), Option<u64>>>>,
 }
 
 impl PropMapping {
+    /// Resolve an enum property's raw value from its kernel-visible name,
+    /// memoizing the result so repeated lookups don't issue `get_property`
+    /// ioctls on the commit path.
+    pub(crate) fn cached_enum_value<D: ControlDevice>(
+        &self,
+        fd: &D,
+        prop: property::Handle,
+        name: &'static str,
+    ) -> Option<u64> {
+        let mut cache = self.enum_values.lock().unwrap();
+        if let Some(value) = cache.get(&(prop, name)) {
+            return *value;
+        }
+        let resolved = (|| {
+            let info = fd.get_property(prop).ok()?;
+            let property::ValueType::Enum(values) = info.value_type() else {
+                return None;
+            };
+            let (raw_values, entries) = values.values();
+            entries
+                .iter()
+                .zip(raw_values.iter())
+                .find(|(entry, _)| entry.name().to_string_lossy() == name)
+                .map(|(_, raw)| *raw)
+        })();
+        cache.insert((prop, name), resolved);
+        resolved
+    }
     pub(crate) fn conn_prop_handle(
         &self,
         handle: connector::Handle,

@@ -430,18 +430,15 @@ impl DrmColorspace {
 
     /// Select the right connector Colorspace for a given [`ImageDescription`].
     ///
-    /// The mapping follows the wlroots / sway choice: BT.2020 primaries +
-    /// PQ/HLG transfer → `BT2020_RGB` for RGB pixel formats; BT.2020
-    /// primaries + SDR TF → `BT2020_YCC` (treated as YCbCr container);
-    /// Display P3 / DCI P3 → the matching P3 value; everything else →
-    /// `Default`.
+    /// The `Colorspace` property describes the *wire* signal, and Smithay's
+    /// DRM compositor always scans out RGB framebuffers — so BT.2020
+    /// primaries map to `BT2020_RGB` regardless of the transfer function.
+    /// (`BT2020_YCC` would tell the sink to expect YCbCr-encoded data and
+    /// mis-decode every pixel.) Display P3 / DCI P3 → the matching P3 value;
+    /// everything else → `Default`.
     pub fn from_image_description(desc: &ImageDescription) -> Self {
         if desc.primaries == Primaries::BT2020 {
-            if desc.transfer_function.is_hdr() {
-                DrmColorspace::Bt2020Rgb
-            } else {
-                DrmColorspace::Bt2020Ycc
-            }
+            DrmColorspace::Bt2020Rgb
         } else if desc.primaries == Primaries::DISPLAY_P3 {
             DrmColorspace::DciP3RgbD65
         } else if desc.primaries == Primaries::DCI_P3 {
@@ -503,12 +500,16 @@ pub fn plane_color_encoding_name(encoding: ColorEncoding) -> Option<&'static str
 ///
 /// Kernel values: `YCbCr limited range`, `YCbCr full range`.
 ///
-/// Only meaningful for YCbCr planes; returns `None` for RGB buffers.
-pub fn plane_color_range_name(range: ColorRange) -> &'static str {
-    match range {
+/// Only meaningful for YCbCr planes; returns `None` for
+/// [`ColorEncoding::Rgb`] so RGB buffers never override the driver's default.
+pub fn plane_color_range_name(encoding: ColorEncoding, range: ColorRange) -> Option<&'static str> {
+    if encoding == ColorEncoding::Rgb {
+        return None;
+    }
+    Some(match range {
         ColorRange::Full => "YCbCr full range",
         ColorRange::Limited => "YCbCr limited range",
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -612,7 +613,9 @@ mod tests {
     }
 
     #[test]
-    fn colorspace_from_bt2020_sdr_is_bt2020_ycc() {
+    fn colorspace_from_bt2020_sdr_is_bt2020_rgb() {
+        // The scanout framebuffer is RGB regardless of the transfer function;
+        // signalling a YCC colorspace would make the sink mis-decode it.
         let desc = ImageDescription {
             primaries: Primaries::BT2020,
             transfer_function: TransferFunction::Bt1886,
@@ -620,7 +623,7 @@ mod tests {
         };
         assert_eq!(
             DrmColorspace::from_image_description(&desc),
-            DrmColorspace::Bt2020Ycc
+            DrmColorspace::Bt2020Rgb
         );
     }
 
@@ -693,8 +696,16 @@ mod tests {
 
     #[test]
     fn plane_color_range_names() {
-        assert_eq!(plane_color_range_name(ColorRange::Full), "YCbCr full range");
-        assert_eq!(plane_color_range_name(ColorRange::Limited), "YCbCr limited range");
+        assert_eq!(plane_color_range_name(ColorEncoding::Rgb, ColorRange::Full), None);
+        assert_eq!(plane_color_range_name(ColorEncoding::Rgb, ColorRange::Limited), None);
+        assert_eq!(
+            plane_color_range_name(ColorEncoding::Bt709, ColorRange::Full),
+            Some("YCbCr full range")
+        );
+        assert_eq!(
+            plane_color_range_name(ColorEncoding::Bt2020, ColorRange::Limited),
+            Some("YCbCr limited range")
+        );
     }
 
     #[test]

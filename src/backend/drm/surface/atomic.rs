@@ -727,6 +727,17 @@ impl AtomicDrmSurface {
     /// property. Returns `None` if the property is not supported.
     pub fn connector_max_bpc_range(&self, conn: connector::Handle) -> Option<(u64, u64)> {
         let mapping = self.prop_mapping.read().unwrap();
+        self.connector_max_bpc_range_locked(&mapping, conn)
+    }
+
+    /// [`Self::connector_max_bpc_range`] for callers that already hold a
+    /// `prop_mapping` read guard. `std::sync::RwLock` read locks are not
+    /// reentrant — taking a second one while a writer queues deadlocks.
+    fn connector_max_bpc_range_locked(
+        &self,
+        mapping: &PropMapping,
+        conn: connector::Handle,
+    ) -> Option<(u64, u64)> {
         let prop = mapping.conn_prop_handle(conn, "max bpc").ok()?;
         let info = self.fd.get_property(prop).ok()?;
         match info.value_type() {
@@ -809,7 +820,7 @@ impl AtomicDrmSurface {
 
         for conn in pending.connectors.iter().copied() {
             if let Ok(prop) = prop_mapping.conn_prop_handle(conn, "Colorspace")
-                && let Some(raw) = self.enum_value_by_name(prop, colorspace.name())
+                && let Some(raw) = prop_mapping.cached_enum_value(&*self.fd, prop, colorspace.name())
             {
                 color.colorspace = Some(raw);
                 applied.colorspace = Some(colorspace.name());
@@ -831,8 +842,7 @@ impl AtomicDrmSurface {
             // `max bpc` is a hint: raise it so the driver may pick a deeper
             // format, clamped to what the property accepts.
             if let Some(desc) = desc
-                && prop_mapping.conn_prop_handle(conn, "max bpc").is_ok()
-                && let Some((min, max)) = self.connector_max_bpc_range(conn)
+                && let Some((min, max)) = self.connector_max_bpc_range_locked(&prop_mapping, conn)
             {
                 let wanted = (recommended_max_bpc(desc) as u64).clamp(min, max);
                 color.max_bpc = Some(wanted);
@@ -931,23 +941,23 @@ impl AtomicDrmSurface {
         }
 
         let color = accepted;
+        let hdr_metadata_accepted = color.hdr_metadata.is_some();
         pending.color = color;
         // Force the next commit to actually run even if nothing else changed.
         current.color = ColorState::default();
 
         // Hold the blob until a later call replaces it, plus the metadata it came from so
-        // `reset_state` can rebuild it.
-        *self.color_blob.lock().unwrap() = blob;
-        *self.color_metadata.lock().unwrap() =
-            desc.map(HdrOutputMetadata::from_image_description);
+        // `reset_state` can rebuild it. Only when the probe accepted the property:
+        // storing rejected metadata would make `reset_state` re-stage — without a
+        // test commit — a value the driver already refused, failing the first
+        // real commit after resume.
+        *self.color_blob.lock().unwrap() = blob.filter(|_| hdr_metadata_accepted);
+        *self.color_metadata.lock().unwrap() = desc
+            .filter(|_| hdr_metadata_accepted)
+            .map(HdrOutputMetadata::from_image_description);
         debug!(?applied, "staged HDR connector properties");
 
         Ok(applied)
-    }
-
-    /// Resolve an enum property's raw value from its kernel-visible name.
-    fn enum_value_by_name(&self, prop: property::Handle, name: &str) -> Option<u64> {
-        enum_value_by_name(&*self.fd, prop, name)
     }
 
     pub fn use_vrr(&self, value: bool) -> Result<(), Error> {
@@ -1566,6 +1576,18 @@ impl<'a> AtomicRequest<'a> {
     fn reset_connector(&mut self, conn: connector::Handle) -> Result<(), Error> {
         let connector_props = self.connector_props.entry(conn).or_default();
         connector_props.insert("CRTC_ID", property::Value::CRTC(None));
+        // Hand the sink back in SDR, exactly like the release-mode request
+        // builder. Without this a surface-only teardown leaves the monitor in
+        // HDR for whoever takes DRM master next — but only in debug builds,
+        // which makes for miserable bug reports.
+        self.set_connector_color(
+            conn,
+            ColorState {
+                colorspace: Some(0),
+                hdr_metadata: Some(0),
+                max_bpc: None,
+            },
+        );
         Ok(())
     }
 
@@ -1649,18 +1671,47 @@ impl<'a> AtomicRequest<'a> {
                     name: "rotation",
                 });
             }
-            // Advisory, same as the release path: skip what the plane lacks.
-            if let Some(name) = plane_color_encoding_name(config.color_encoding)
-                && let Ok(prop) = self.mapping.plane_prop_handle(handle, "COLOR_ENCODING")
-                && let Some(raw) = enum_value_by_name(self.fd, prop, name)
-            {
+            // COLOR_ENCODING / COLOR_RANGE only apply to YCbCr buffers; for RGB
+            // the kernel ignores them, so leave them untouched to preserve the
+            // driver's defaults for other clients. A YCbCr buffer on a plane
+            // that cannot express the requested matrix must fail the test (like
+            // rotation / alpha) so the compositor falls back to rendering
+            // instead of scanning out with the wrong conversion.
+            if let Some(encoding_name) = plane_color_encoding_name(config.color_encoding) {
+                let raw = self
+                    .mapping
+                    .plane_prop_handle(handle, "COLOR_ENCODING")
+                    .ok()
+                    .and_then(|prop| self.mapping.cached_enum_value(self.fd, prop, encoding_name));
+                let Some(raw) = raw else {
+                    return Err(Error::UnknownProperty {
+                        handle: handle.into(),
+                        name: "COLOR_ENCODING",
+                    });
+                };
                 plane_props.insert("COLOR_ENCODING", property::Value::Unknown(raw));
-            }
-            if let Ok(prop) = self.mapping.plane_prop_handle(handle, "COLOR_RANGE")
-                && let Some(raw) =
-                    enum_value_by_name(self.fd, prop, plane_color_range_name(config.color_range))
-            {
-                plane_props.insert("COLOR_RANGE", property::Value::Unknown(raw));
+
+                let range_name = plane_color_range_name(config.color_encoding, config.color_range)
+                    .expect("non-RGB encoding always has a range name");
+                let raw = self
+                    .mapping
+                    .plane_prop_handle(handle, "COLOR_RANGE")
+                    .ok()
+                    .and_then(|prop| self.mapping.cached_enum_value(self.fd, prop, range_name));
+                match raw {
+                    Some(raw) => {
+                        plane_props.insert("COLOR_RANGE", property::Value::Unknown(raw));
+                    }
+                    // Limited range matches the kernel default for YCbCr, so
+                    // only a full-range buffer needs the property.
+                    None if config.color_range == crate::utils::color::ColorRange::Full => {
+                        return Err(Error::UnknownProperty {
+                            handle: handle.into(),
+                            name: "COLOR_RANGE",
+                        });
+                    }
+                    None => {}
+                }
             }
             if self.mapping.plane_prop_handle(handle, "alpha").is_ok() {
                 plane_props.insert(
@@ -1954,19 +2005,55 @@ impl<'a> AtomicRequest<'a> {
                     name: "alpha",
                 });
             }
-            // Advisory: a plane without these just does not do per-plane conversion, so a
-            // missing property is skipped rather than failing the commit.
-            if let Some(name) = plane_color_encoding_name(config.color_encoding)
-                && let Ok(prop) = self.mapping.plane_prop_handle(handle, "COLOR_ENCODING")
-                && let Some(raw) = enum_value_by_name(self.fd, prop, name)
-            {
+            // COLOR_ENCODING / COLOR_RANGE only apply to YCbCr buffers; for RGB
+            // the kernel ignores them, so leave them untouched to preserve the
+            // driver's defaults for other clients. A YCbCr buffer on a plane
+            // that cannot express the requested matrix must fail the test (like
+            // rotation / alpha) so the compositor falls back to rendering
+            // instead of scanning out with the wrong conversion.
+            if let Some(encoding_name) = plane_color_encoding_name(config.color_encoding) {
+                let prop_and_raw = self
+                    .mapping
+                    .plane_prop_handle(handle, "COLOR_ENCODING")
+                    .ok()
+                    .and_then(|prop| {
+                        self.mapping
+                            .cached_enum_value(self.fd, prop, encoding_name)
+                            .map(|raw| (prop, raw))
+                    });
+                let Some((prop, raw)) = prop_and_raw else {
+                    return Err(Error::UnknownProperty {
+                        handle: handle.into(),
+                        name: "COLOR_ENCODING",
+                    });
+                };
                 self.request.add_property(handle, prop, property::Value::Unknown(raw));
-            }
-            if let Ok(prop) = self.mapping.plane_prop_handle(handle, "COLOR_RANGE")
-                && let Some(raw) =
-                    enum_value_by_name(self.fd, prop, plane_color_range_name(config.color_range))
-            {
-                self.request.add_property(handle, prop, property::Value::Unknown(raw));
+
+                let range_name = plane_color_range_name(config.color_encoding, config.color_range)
+                    .expect("non-RGB encoding always has a range name");
+                let prop_and_raw = self
+                    .mapping
+                    .plane_prop_handle(handle, "COLOR_RANGE")
+                    .ok()
+                    .and_then(|prop| {
+                        self.mapping
+                            .cached_enum_value(self.fd, prop, range_name)
+                            .map(|raw| (prop, raw))
+                    });
+                match prop_and_raw {
+                    Some((prop, raw)) => {
+                        self.request.add_property(handle, prop, property::Value::Unknown(raw));
+                    }
+                    // Limited range matches the kernel default for YCbCr, so
+                    // only a full-range buffer needs the property.
+                    None if config.color_range == crate::utils::color::ColorRange::Full => {
+                        return Err(Error::UnknownProperty {
+                            handle: handle.into(),
+                            name: "COLOR_RANGE",
+                        });
+                    }
+                    None => {}
+                }
             }
             if let Ok(prop) = self.mapping.plane_prop_handle(handle, "FB_DAMAGE_CLIPS") {
                 if let Some(damage) = config.damage_clips.as_ref() {
@@ -2127,16 +2214,3 @@ impl<'a> AtomicRequest<'a> {
     }
 }
 
-/// Resolve an enum property's raw value from its kernel-visible name.
-fn enum_value_by_name<A: ControlDevice>(fd: &A, prop: property::Handle, name: &str) -> Option<u64> {
-    let info = fd.get_property(prop).ok()?;
-    let property::ValueType::Enum(values) = info.value_type() else {
-        return None;
-    };
-    let (raw_values, entries) = values.values();
-    entries
-        .iter()
-        .zip(raw_values.iter())
-        .find(|(entry, _)| entry.name().to_string_lossy() == name)
-        .map(|(_, raw)| *raw)
-}
