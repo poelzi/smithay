@@ -779,7 +779,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
         );
         let color_representation_state = ColorRepresentationState::new::<Self>(
             &dh,
-            [AlphaMode::PremultipliedElectrical, AlphaMode::Straight],
+            [AlphaMode::PremultipliedElectrical],
             [
                 (Coefficients::Identity, ColorRange::Full),
                 (Coefficients::Bt709, ColorRange::Limited),
