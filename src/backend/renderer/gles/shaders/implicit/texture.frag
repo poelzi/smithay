@@ -21,6 +21,15 @@ uniform float tint;
 #endif
 
 #if defined(COLOR_CONVERT)
+    // Wayland's premultiplied-electrical mode multiplies RGB after the source
+    // transfer function. Nonlinear decoding must operate on straight signal
+    // values, otherwise translucent edges become too dark. Convert back to
+    // destination-electrical premultiplication before blending.
+    #if !defined(NO_ALPHA)
+        float source_alpha = color.a;
+        color.rgb = source_alpha > 0.0 ? color.rgb / source_alpha : vec3(0.0);
+    #endif
+
 uniform float color_luminance_scale;
 #if defined(TONE_MAP)
 uniform vec3 color_tonemap;
@@ -93,6 +102,10 @@ void main() {
         color.rgb = color_oetf_pq(color.rgb);
     #elif defined(DST_TF_HLG)
         color.rgb = color_oetf_hlg(color.rgb);
+    #endif
+
+    #if !defined(NO_ALPHA)
+        color.rgb *= source_alpha;
     #endif
 
 #endif  // COLOR_CONVERT
