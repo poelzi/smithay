@@ -239,7 +239,9 @@ where
                 let description = _state.output_image_description(&output).unwrap_or_else(|| {
                     _state
                         .color_management_state()
-                        .image_description_from_render_description(crate::utils::color::ImageDescription::SRGB)
+                        .image_description_from_render_description(
+                            crate::utils::color::ImageDescription::SRGB,
+                        )
                 });
                 let id = description.id();
                 let instance = data_init.init(
@@ -404,10 +406,7 @@ where
     ) {
         match request {
             wp_color_management_surface_feedback_v1::Request::Destroy => {}
-            wp_color_management_surface_feedback_v1::Request::GetPreferred { image_description }
-            | wp_color_management_surface_feedback_v1::Request::GetPreferredParametric {
-                image_description,
-            } => {
+            wp_color_management_surface_feedback_v1::Request::GetPreferred { image_description } => {
                 let Some(surface) = self.surface() else {
                     resource.post_error(
                         wp_color_management_surface_feedback_v1::Error::Inert,
@@ -427,6 +426,49 @@ where
                     return;
                 };
 
+                let id = description.id();
+                let instance = data_init.init(
+                    image_description,
+                    ImageDescriptionUserData {
+                        description,
+                        allow_info: true,
+                    },
+                );
+                send_ready(&instance, id);
+            }
+            wp_color_management_surface_feedback_v1::Request::GetPreferredParametric {
+                image_description,
+            } => {
+                let Some(surface) = self.surface() else {
+                    resource.post_error(
+                        wp_color_management_surface_feedback_v1::Error::Inert,
+                        "wl_surface was destroyed",
+                    );
+                    return;
+                };
+
+                let Some(preferred) = _state.preferred_image_description(&surface) else {
+                    let desc = data_init.init(image_description, GlobalData);
+                    desc.failed(
+                        wp_image_description_v1::Cause::Unsupported,
+                        "no preferred image description configured".into(),
+                    );
+                    return;
+                };
+
+                let description = if matches!(preferred.contents(), ImageDescriptionContents::Parametric(_)) {
+                    preferred
+                } else {
+                    // ICC data cannot in general be losslessly reduced to the
+                    // parametric protocol model. Select a safe parametric
+                    // preference instead of violating this request's guarantee.
+                    let render_description = preferred
+                        .to_render_description()
+                        .unwrap_or(crate::utils::color::ImageDescription::SRGB);
+                    _state
+                        .color_management_state()
+                        .image_description_from_render_description(render_description)
+                };
                 let id = description.id();
                 let instance = data_init.init(
                     image_description,
