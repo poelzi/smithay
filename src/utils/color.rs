@@ -413,6 +413,40 @@ impl ImageDescription {
     pub fn is_hdr(&self) -> bool {
         self.transfer_function.is_hdr() || matches!(self.luminance, Some(l) if l.reference > 100.0)
     }
+
+    /// The absolute luminance in cd/m² that an encoded signal value of `1.0`
+    /// represents for this description.
+    ///
+    /// PQ and HLG are absolute transfer functions (10000 / 1000 cd/m² at full
+    /// scale); the SDR curves are relative to the reference white, defaulting
+    /// to sRGB's 80 cd/m² when no explicit luminance is set. Every luminance
+    /// scaling in Smithay (CPU color conversion, the GLES shader uniform, the
+    /// direct-scanout gate) derives its factor from this single definition so
+    /// the paths cannot diverge.
+    pub fn full_scale_nits(&self) -> f32 {
+        match self.transfer_function {
+            TransferFunction::St2084Pq => 10_000.0,
+            TransferFunction::Hlg => 1_000.0,
+            _ => self
+                .luminance
+                .map(|l| l.reference)
+                .unwrap_or(Luminance::SRGB.reference),
+        }
+    }
+
+    /// Multiplier to apply to linear light decoded from `self` before encoding
+    /// it for `dst`, so that reference white keeps its absolute luminance.
+    ///
+    /// `1.0` when both descriptions resolve to the same full-scale luminance.
+    pub fn luminance_scale_to(&self, dst: &ImageDescription) -> f32 {
+        let src_nits = self.full_scale_nits();
+        let dst_nits = dst.full_scale_nits();
+        if src_nits > 0.0 && dst_nits > 0.0 {
+            src_nits / dst_nits
+        } else {
+            1.0
+        }
+    }
 }
 
 impl Default for ImageDescription {
@@ -472,8 +506,7 @@ struct ColorTransformInner {
     dst: ImageDescription,
     /// Pre-computed 3×3 linear-light RGB→RGB primary-conversion matrix.
     matrix: [[f32; 3]; 3],
-    /// `src.luminance.reference / dst.luminance.reference`, or 1.0 if
-    /// either is unset.
+    /// [`ImageDescription::luminance_scale_to`] of `src` towards `dst`.
     luminance_scale: f32,
 }
 
@@ -489,10 +522,7 @@ impl ColorTransform {
             return Self::identity();
         }
         let matrix = Primaries::conversion_matrix(&src.primaries, &dst.primaries);
-        let luminance_scale = match (src.luminance, dst.luminance) {
-            (Some(s), Some(d)) if d.reference > 0.0 => s.reference / d.reference,
-            _ => 1.0,
-        };
+        let luminance_scale = src.luminance_scale_to(&dst);
         ColorTransform(Arc::new(ColorTransformInner {
             src,
             dst,
@@ -527,8 +557,9 @@ impl ColorTransform {
     /// to keep the reference-white level of source content at the
     /// destination's reference-white level.
     ///
-    /// `1.0` when either description has no explicit luminance, or when
-    /// they already match.
+    /// Computed through absolute luminance ([`ImageDescription::luminance_scale_to`]),
+    /// so PQ / HLG sources and destinations scale correctly. `1.0` when the
+    /// descriptions already share a full-scale luminance.
     pub fn luminance_scale(&self) -> f32 {
         self.0.luminance_scale
     }
@@ -684,9 +715,11 @@ mod tests {
         assert!(!t.is_identity());
         let id = ColorTransform::identity();
         assert!(!t.ptr_eq(&id));
-        // HDR10 reference 203, sRGB reference 80 -> scale 80/203 ≈ 0.394.
-        let expected = 80.0 / 203.0;
-        assert!((t.luminance_scale() - expected).abs() < 1e-4);
+        // PQ is absolute: signal 1.0 is 10000 cd/m², so sRGB white (80 cd/m²)
+        // maps to 80/10000 of full scale. The old reference-ratio 80/203 sent
+        // white to ~3940 cd/m².
+        let expected = 80.0 / 10_000.0;
+        assert!((t.luminance_scale() - expected).abs() < 1e-6);
     }
 
     #[test]

@@ -94,17 +94,10 @@ impl Color32F {
             matrix[2][0] * linear[0] + matrix[2][1] * linear[1] + matrix[2][2] * linear[2],
         ];
 
-        let full_scale_nits = |description: ImageDescription| match description.transfer_function {
-            TransferFunction::St2084Pq => 10_000.0,
-            TransferFunction::Hlg => 1_000.0,
-            _ => description.luminance.map(|l| l.reference).unwrap_or(1.0),
-        };
-        let dst_scale = full_scale_nits(dst);
-        let scale = if dst_scale > 0.0 {
-            full_scale_nits(src) / dst_scale
-        } else {
-            1.0
-        };
+        // Shared with the GLES shader path (`ColorVariantKey::luminance_scale`),
+        // so a description without explicit luminance converts identically on
+        // the CPU (single-pixel buffers) and on the GPU (textures).
+        let scale = src.luminance_scale_to(&dst);
         let encoded = linear.map(|value| dst.transfer_function.from_linear(value * scale));
 
         Self::new(encoded[0] * alpha, encoded[1] * alpha, encoded[2] * alpha, alpha)
