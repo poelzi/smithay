@@ -71,7 +71,10 @@ use crate::{
         drm::DrmNode,
         renderer::FrameContext,
     },
-    utils::{Buffer as BufferCoords, Physical, Rectangle, Size, Transform},
+    utils::{
+        Buffer as BufferCoords, Physical, Rectangle, Size, Transform,
+        color::{ColorEncoding, ColorRange, ImageDescription},
+    },
 };
 use tracing::{debug, info, info_span, instrument, trace, trace_span, warn};
 #[cfg(feature = "wayland_frontend")]
@@ -1675,6 +1678,24 @@ struct MultiTextureInternal {
     format: Option<Fourcc>,
     #[allow(dead_code)]
     buffer_format: Format,
+    color_metadata: MultiTextureColorMetadata,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MultiTextureColorMetadata {
+    image_description: ImageDescription,
+    color_encoding: ColorEncoding,
+    color_range: ColorRange,
+}
+
+impl Default for MultiTextureColorMetadata {
+    fn default() -> Self {
+        Self {
+            image_description: ImageDescription::SRGB,
+            color_encoding: ColorEncoding::Rgb,
+            color_range: ColorRange::Full,
+        }
+    }
 }
 // SAFETY: We require `Send` for textures of renderers suitable for the MultiRenderer.
 //  Type erasure just forces us to do this instead.
@@ -1725,6 +1746,7 @@ impl MultiTexture {
                     size,
                     format: None,
                     buffer_format,
+                    color_metadata: Default::default(),
                 }))
             });
         {
@@ -1745,6 +1767,7 @@ impl MultiTexture {
             size,
             format: None,
             buffer_format,
+            color_metadata: Default::default(),
         })))
     }
 
@@ -1766,7 +1789,15 @@ impl MultiTexture {
                 modifier: Modifier::Invalid,
             },
         );
-        multi.0.lock().unwrap().format = texture.format();
+        {
+            let mut internal = multi.0.lock().unwrap();
+            internal.format = texture.format();
+            internal.color_metadata = MultiTextureColorMetadata {
+                image_description: texture.image_description(),
+                color_encoding: texture.color_encoding(),
+                color_range: texture.color_range(),
+            };
+        }
         multi.insert_texture::<A>(render_id, texture);
         Some(multi)
     }
@@ -1785,7 +1816,9 @@ impl MultiTexture {
         <<A::Device as ApiDevice>::Renderer as RendererSuper>::TextureId: Clone + Send + 'static,
     {
         let tex = self.0.lock().unwrap();
-        tex.textures
+        let metadata = tex.color_metadata;
+        let texture = tex
+            .textures
             .get(&render_id.erased())
             .and_then(|texture| match texture {
                 GpuSingleTexture::Direct(texture) => Some(texture),
@@ -1797,7 +1830,16 @@ impl MultiTexture {
                     &**texture,
                 )
             })
-            .cloned()
+            .cloned();
+        drop(tex);
+
+        texture.inspect(|texture| {
+            texture.set_color_metadata(
+                metadata.image_description,
+                metadata.color_encoding,
+                metadata.color_range,
+            );
+        })
     }
 
     fn needs_synchronization<A: GraphicsApi + 'static>(
@@ -1822,10 +1864,17 @@ impl MultiTexture {
         <A::Device as ApiDevice>::Renderer: ImportDma,
     {
         let mut tex = self.0.lock().unwrap();
+        let metadata = tex.color_metadata;
         if let Some(GpuSingleTexture::Dma { texture, dmabuf, .. }) =
             tex.textures.get_mut(&renderer.context_id().erased())
         {
-            *texture = Box::new(renderer.import_dmabuf(dmabuf, None)?) as Box<_>;
+            let imported = renderer.import_dmabuf(dmabuf, None)?;
+            imported.set_color_metadata(
+                metadata.image_description,
+                metadata.color_encoding,
+                metadata.color_range,
+            );
+            *texture = Box::new(imported) as Box<_>;
         }
         Ok(())
     }
@@ -1838,6 +1887,11 @@ impl MultiTexture {
         <<A::Device as ApiDevice>::Renderer as RendererSuper>::TextureId: 'static,
     {
         let mut tex = self.0.lock().unwrap();
+        texture.set_color_metadata(
+            tex.color_metadata.image_description,
+            tex.color_metadata.color_encoding,
+            tex.color_metadata.color_range,
+        );
         let format = texture.format();
         if format != tex.format && !tex.textures.is_empty() {
             warn!(has = ?tex.format, got = ?format, "Multi-SubTexture with wrong format!");
@@ -1948,6 +2002,27 @@ impl Texture for MultiTexture {
     }
     fn format(&self) -> Option<Fourcc> {
         self.0.lock().unwrap().format
+    }
+    fn image_description(&self) -> ImageDescription {
+        self.0.lock().unwrap().color_metadata.image_description
+    }
+    fn color_encoding(&self) -> ColorEncoding {
+        self.0.lock().unwrap().color_metadata.color_encoding
+    }
+    fn color_range(&self) -> ColorRange {
+        self.0.lock().unwrap().color_metadata.color_range
+    }
+    fn set_color_metadata(
+        &self,
+        image_description: ImageDescription,
+        color_encoding: ColorEncoding,
+        color_range: ColorRange,
+    ) {
+        self.0.lock().unwrap().color_metadata = MultiTextureColorMetadata {
+            image_description,
+            color_encoding,
+            color_range,
+        };
     }
 }
 
