@@ -228,7 +228,16 @@ impl<R: Renderer> RenderElement<R> for SolidColorRenderElement {
         _opaque_regions: &[Rectangle<i32, Physical>],
         _cache: Option<&UserDataMap>,
     ) -> Result<(), R::Error> {
-        frame.draw_solid(dst, damage, self.color)
+        // The color is sRGB-encoded, matching this element's
+        // `Element::image_description` default. Route it through the
+        // converting path so an HDR output does not decode signal 1.0 as the
+        // panel's full-scale luminance.
+        frame.draw_solid_color(
+            dst,
+            damage,
+            self.color,
+            crate::utils::color::ImageDescription::SRGB,
+        )
     }
 
     #[inline]

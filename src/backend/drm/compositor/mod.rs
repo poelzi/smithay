@@ -2854,7 +2854,13 @@ where
             return;
         }
 
+        // The damage tracker also carries the output image description; carry
+        // it over so a mode change does not silently fall back to sRGB
+        // rendering while the connector stays in HDR.
+        let output_image_description = self.damage_tracker.output_image_description();
         self.damage_tracker = OutputDamageTracker::from_mode_source(output_mode_source.clone());
+        self.damage_tracker
+            .set_output_image_description(output_image_description);
         self.output_mode_source = output_mode_source;
     }
 
@@ -2894,7 +2900,7 @@ where
         }
 
         let output_description = self.output_image_description().unwrap_or(ImageDescription::SRGB);
-        if element.image_description() != output_description {
+        if scanout_needs_color_conversion(&element.image_description(), &output_description) {
             trace!(
                 element = ?element.id(),
                 element_description = ?element.image_description(),
@@ -4188,6 +4194,21 @@ fn apply_underlying_storage_transform(
 }
 
 #[inline]
+/// Whether handing a buffer with description `src` directly to a plane on an
+/// output driven with description `dst` would change how its pixels are
+/// interpreted compared to compositing it through the renderer.
+///
+/// Only the properties that define the signal encoding are compared: the
+/// primaries, the transfer function, and the effective luminance scaling.
+/// Content metadata (mastering display, max_cll / max_fall) travels to the
+/// sink via `HDR_OUTPUT_METADATA` and does not change the encoding, so an
+/// HDR10 video with mastering metadata still direct-scans on an HDR10 output.
+fn scanout_needs_color_conversion(src: &ImageDescription, dst: &ImageDescription) -> bool {
+    src.primaries != dst.primaries
+        || src.transfer_function != dst.transfer_function
+        || (src.luminance_scale_to(dst) - 1.0).abs() > f32::EPSILON
+}
+
 fn apply_output_transform(transform: Transform, output_transform: Transform) -> Transform {
     match (transform, output_transform) {
         (Transform::Normal, output_transform) => output_transform,

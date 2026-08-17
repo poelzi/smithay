@@ -348,6 +348,16 @@ impl OutputDamageTracker {
         &self.mode
     }
 
+    /// Convert the caller's sRGB-encoded clear color into the output's image
+    /// description, so an HDR output does not display it at full panel
+    /// brightness.
+    fn convert_clear_color(&self, clear_color: Color32F) -> Color32F {
+        match self.output_image_description {
+            Some(description) => clear_color.convert_color_space(ImageDescription::SRGB, description),
+            None => clear_color,
+        }
+    }
+
     /// Set the [`ImageDescription`] describing this output's scanout buffer.
     ///
     /// It is forwarded to every frame this tracker creates via
@@ -394,7 +404,7 @@ impl OutputDamageTracker {
         R: Renderer,
         R::TextureId: Texture,
     {
-        let clear_color = clear_color.into();
+        let clear_color = self.convert_clear_color(clear_color.into());
         let (output_size, output_scale, output_transform) =
             std::convert::TryInto::<(Size<i32, Physical>, Scale<f64>, Transform)>::try_into(&self.mode)?;
 
@@ -451,7 +461,7 @@ impl OutputDamageTracker {
         R: Renderer,
         R::TextureId: Texture,
     {
-        let clear_color = clear_color.into();
+        let clear_color = self.convert_clear_color(clear_color.into());
         let (output_size, output_scale, output_transform) =
             std::convert::TryInto::<(Size<i32, Physical>, Scale<f64>, Transform)>::try_into(&self.mode)?;
 
