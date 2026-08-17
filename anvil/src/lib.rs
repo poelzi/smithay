@@ -11,6 +11,8 @@
 pub mod cursor;
 pub mod drawing;
 pub mod focus;
+#[cfg(feature = "udev")]
+pub mod hdr_ci;
 pub mod hdr_pattern;
 pub mod input_handler;
 #[cfg(feature = "libei")]

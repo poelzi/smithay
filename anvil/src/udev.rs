@@ -540,6 +540,22 @@ pub fn run_udev() {
     let signal = event_loop.get_signal();
     state.color_management_state.set_waker(move || signal.wakeup());
 
+    // Optional control channel for the on-hardware HDR test suite
+    // (anvil/scripts/hdr-suite.sh). See `crate::hdr_ci` for the commands.
+    if let Ok(fifo) = std::env::var("ANVIL_HDR_CI_FIFO") {
+        let (tx, rx) = smithay::reexports::calloop::channel::channel();
+        crate::hdr_ci::spawn_fifo_reader(std::path::PathBuf::from(&fifo), tx);
+        event_loop
+            .handle()
+            .insert_source(rx, |event, _, state| {
+                if let smithay::reexports::calloop::channel::Event::Msg(command) = event {
+                    state.handle_hdr_ci_command(command);
+                }
+            })
+            .expect("failed to insert the HDR CI control source");
+        info!("HDRCI control channel: {fifo}");
+    }
+
     while state.running.load(Ordering::SeqCst) {
         let result = event_loop.dispatch(Some(Duration::from_millis(16)), &mut state);
         if result.is_err() {
@@ -1815,6 +1831,10 @@ fn render_surface<'a>(
         // size by the output scale (and account for the transform), otherwise
         // the elements render `scale`× too large on scaled outputs.
         let scale = output.current_scale().fractional_scale();
+        let output_description = surface
+            .drm_output
+            .with_compositor(|compositor| compositor.output_image_description())
+            .unwrap_or(smithay::utils::color::ImageDescription::SRGB);
         let size = output
             .current_mode()
             .map(|m| {
@@ -1826,7 +1846,7 @@ fn render_surface<'a>(
                     .to_i32_round()
             })
             .unwrap_or_default();
-        elements.extend(pattern.elements(size, scale).into_iter().map(|e| {
+        elements.extend(pattern.elements(size, scale, output_description).into_iter().map(|e| {
             OutputRenderElements::Custom(CustomRenderElements::HdrPattern(e))
         }));
     }
@@ -1867,4 +1887,193 @@ fn render_surface<'a>(
     }
 
     Ok((rendered, states))
+}
+
+impl AnvilState<UdevData> {
+    /// Apply a command from the HDR test suite's control channel.
+    fn handle_hdr_ci_command(&mut self, command: crate::hdr_ci::CiCommand) {
+        use crate::hdr_ci::CiCommand;
+        match command {
+            CiCommand::Hdr(on) => {
+                // Apply immediately (rather than waiting for the next frame's
+                // Super+H check) so the suite can assert KMS state right after.
+                self.apply_output_image_description(
+                    on.then_some(smithay::utils::color::ImageDescription::HDR10),
+                );
+                info!("HDRCI applied hdr={on}");
+            }
+            CiCommand::Pattern(key) => {
+                if crate::hdr_pattern::set_pattern(&key) {
+                    info!("HDRCI applied pattern={key}");
+                } else {
+                    warn!("HDRCI unknown pattern: {key}");
+                }
+            }
+            CiCommand::Transform(transform) => {
+                let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+                for output in outputs {
+                    output.change_current_state(None, Some(transform), None, None);
+                }
+                info!("HDRCI applied transform={transform:?}");
+            }
+            CiCommand::Scale(factor) => {
+                let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+                for output in outputs {
+                    output.change_current_state(
+                        None,
+                        None,
+                        Some(smithay::output::Scale::Fractional(factor)),
+                        None,
+                    );
+                }
+                info!("HDRCI applied scale={factor}");
+            }
+            CiCommand::Profile(name) => match crate::hdr_ci::profile_description(&name) {
+                Some(description) => {
+                    self.apply_output_image_description(description);
+                    info!("HDRCI applied profile={name}");
+                }
+                None => warn!("HDRCI unknown profile: {name}"),
+            },
+            CiCommand::Verify => self.hdr_ci_verify(),
+            CiCommand::Quit => {
+                info!("HDRCI quit");
+                self.running.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Drive every output with the given image description (`None` = SDR),
+    /// with the same accept-or-fall-back-to-SDR semantics as the Super+H
+    /// toggle, and keep the color-management protocol state in sync.
+    fn apply_output_image_description(
+        &mut self,
+        description: Option<smithay::utils::color::ImageDescription>,
+    ) {
+        // Keep the per-frame Super+H toggle in agreement so it does not
+        // re-apply a stale request on the next frame.
+        crate::hdr_pattern::set_hdr(description.is_some());
+
+        let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+        for output in outputs {
+            let Some((device_id, crtc)) = output
+                .user_data()
+                .get::<UdevOutputId>()
+                .map(|id| (id.device_id, id.crtc))
+            else {
+                continue;
+            };
+            let Some(device) = self.backend_data.backends.get_mut(&device_id) else {
+                continue;
+            };
+            let Some(surface) = device.surfaces.get_mut(&crtc) else {
+                continue;
+            };
+
+            let result = surface
+                .drm_output
+                .with_compositor(|compositor| compositor.set_output_image_description(description));
+            let active = match result {
+                Ok(applied)
+                    if description.is_none() || (applied.colorspace.is_some() && applied.hdr_metadata) =>
+                {
+                    info!(
+                        output = output.name(),
+                        colorspace = ?applied.colorspace,
+                        hdr_metadata = applied.hdr_metadata,
+                        "HDRCI output image description switched"
+                    );
+                    description
+                }
+                Ok(applied) => {
+                    warn!(
+                        output = output.name(),
+                        colorspace = ?applied.colorspace,
+                        hdr_metadata = applied.hdr_metadata,
+                        "HDRCI connector did not apply the required HDR properties; staying SDR"
+                    );
+                    if let Err(err) = surface
+                        .drm_output
+                        .with_compositor(|compositor| compositor.set_output_image_description(None))
+                    {
+                        warn!("HDRCI failed to restore SDR connector state: {err}");
+                    }
+                    None
+                }
+                Err(err) => {
+                    warn!(output = output.name(), "HDRCI failed to switch output description: {err}");
+                    continue;
+                }
+            };
+            surface.hdr_requested = active.is_some();
+
+            let render_description =
+                active.unwrap_or(smithay::utils::color::ImageDescription::SRGB);
+            let protocol_description = self
+                .color_management_state
+                .image_description_from_render_description(render_description);
+            self.color_management_state
+                .set_output_image_description(&output, protocol_description);
+        }
+    }
+
+    /// Run the offscreen pixel-verification battery for every output, at the
+    /// output's current mode, scale, transform, and image description.
+    fn hdr_ci_verify(&mut self) {
+        let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+        let mut pass = 0usize;
+        let mut fail = 0usize;
+        for output in outputs {
+            let Some((device_id, crtc)) = output
+                .user_data()
+                .get::<UdevOutputId>()
+                .map(|id| (id.device_id, id.crtc))
+            else {
+                continue;
+            };
+            let Some(device) = self.backend_data.backends.get(&device_id) else {
+                continue;
+            };
+            let Some(surface) = device.surfaces.get(&crtc) else {
+                continue;
+            };
+            let Some(mode) = output.current_mode() else {
+                continue;
+            };
+            let output_description = surface
+                .drm_output
+                .with_compositor(|compositor| compositor.output_image_description())
+                .unwrap_or(smithay::utils::color::ImageDescription::SRGB);
+            let render_node = surface.render_node.unwrap_or(self.backend_data.primary_gpu);
+            let mut renderer = match self.backend_data.gpus.single_renderer(&render_node) {
+                Ok(renderer) => renderer,
+                Err(err) => {
+                    error!("HDRCI no renderer for {render_node}: {err}");
+                    fail += 1;
+                    continue;
+                }
+            };
+
+            let label = output.name();
+            match crate::hdr_ci::run_verification(
+                &mut renderer,
+                mode.size,
+                output.current_scale().fractional_scale(),
+                output.current_transform(),
+                output_description,
+                crate::drawing::CLEAR_COLOR,
+                &label,
+            ) {
+                Ok(reports) => {
+                    pass += reports.iter().filter(|report| report.pass).count();
+                    fail += reports.iter().filter(|report| !report.pass).count();
+                }
+                Err(err) => {
+                    error!("HDRCI verification error on {label}: {err}");
+                    fail += 1;
+                }
+            }
+        }
+        info!("HDRCI verify-done pass={pass} fail={fail}");
+    }
 }

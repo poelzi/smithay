@@ -26,7 +26,10 @@ use smithay::{
             solid::{SolidColorBuffer, SolidColorRenderElement},
         },
     },
-    utils::{Logical, Point, Size, color::TransferFunction},
+    utils::{
+        Logical, Point, Size,
+        color::{ImageDescription, TransferFunction},
+    },
 };
 
 /// Absolute luminances for the staircase, in cd/m².
@@ -85,6 +88,12 @@ pub fn toggle_hdr() -> bool {
     next == HDR_HDR
 }
 
+/// Force the outputs into HDR or SDR, as the Super+H toggle does. Used by the
+/// hardware test suite's control channel.
+pub fn set_hdr(on: bool) {
+    HDR_OVERRIDE.store(if on { HDR_HDR } else { HDR_SDR }, Ordering::SeqCst);
+}
+
 /// Runtime override for the outputs, if the environment or key binding set
 /// one. `None` leaves every output in its independently detected initial mode.
 pub fn hdr_enabled() -> Option<bool> {
@@ -109,6 +118,14 @@ pub enum Pattern {
     /// Large flat patches at 203 and 1000 cd/m² side by side. The easiest way
     /// to see whether highlights actually exceed diffuse white.
     Highlights,
+    /// Pairs of patches: the top half is an sRGB value converted by the
+    /// pipeline, the bottom half the CPU-computed expected result written
+    /// verbatim. On a correct pipeline each column looks like one solid patch;
+    /// a visible seam means the GPU and CPU conversions disagree.
+    ConversionCheck,
+    /// Distinct corner markers (red top-left, green top-right, blue
+    /// bottom-left, white bottom-right) for eyeballing output transforms.
+    Orientation,
     /// Nothing — leaves the normal desktop visible.
     Off,
 }
@@ -123,6 +140,8 @@ impl Pattern {
         Pattern::Staircase,
         Pattern::ColorRamps,
         Pattern::Highlights,
+        Pattern::ConversionCheck,
+        Pattern::Orientation,
     ];
 
     /// Human-readable name, used in the log line on switch.
@@ -132,10 +151,64 @@ impl Pattern {
             Pattern::Staircase => "luminance staircase (1 .. 10000 cd/m²)",
             Pattern::ColorRamps => "per-channel ramps (R/G/B/W)",
             Pattern::Highlights => "flat highlights (203 vs 1000 cd/m²)",
+            Pattern::ConversionCheck => "conversion check (GPU top vs CPU bottom, columns must match)",
+            Pattern::Orientation => "orientation markers (R=TL, G=TR, B=BL, W=BR)",
             Pattern::Off => "off",
         }
     }
+
+    /// Stable machine-readable key, used by the test suite's control channel.
+    pub fn key(self) -> &'static str {
+        match self {
+            Pattern::PqRamp => "pq-ramp",
+            Pattern::Staircase => "staircase",
+            Pattern::ColorRamps => "color-ramps",
+            Pattern::Highlights => "highlights",
+            Pattern::ConversionCheck => "conversion-check",
+            Pattern::Orientation => "orientation",
+            Pattern::Off => "off",
+        }
+    }
+
+    /// Parse a [`Pattern::key`].
+    pub fn from_key(key: &str) -> Option<Pattern> {
+        Pattern::ALL.iter().copied().find(|p| p.key() == key)
+    }
 }
+
+/// Select a pattern by its [`Pattern::key`]. Returns `false` for unknown keys.
+pub fn set_pattern(key: &str) -> bool {
+    let Some(pattern) = Pattern::from_key(key) else {
+        return false;
+    };
+    let index = Pattern::ALL.iter().position(|p| *p == pattern).unwrap();
+    CURRENT.store(index, Ordering::SeqCst);
+    true
+}
+
+/// The sRGB probe colors exercised by [`Pattern::ConversionCheck`] and the
+/// automated verification, chosen to cover the transfer curve's linear toe,
+/// the power segment, saturated primaries, and both endpoints.
+pub const CHECK_COLORS: &[(&str, [f32; 4])] = &[
+    ("white", [1.0, 1.0, 1.0, 1.0]),
+    ("gray50", [0.5, 0.5, 0.5, 1.0]),
+    ("gray25", [0.25, 0.25, 0.25, 1.0]),
+    ("red", [1.0, 0.0, 0.0, 1.0]),
+    ("green", [0.0, 1.0, 0.0, 1.0]),
+    ("blue", [0.0, 0.0, 1.0, 1.0]),
+    ("teal", [0.0, 0.5, 0.5, 1.0]),
+    ("black", [0.0, 0.0, 0.0, 1.0]),
+];
+
+/// The corner-marker colors used by [`Pattern::Orientation`] and the
+/// automated transform verification: (logical corner, sRGB color).
+/// Chosen maximally distinct so a sampling error cannot alias two corners.
+pub const ORIENTATION_CORNERS: &[(&str, [f32; 4])] = &[
+    ("top-left", [1.0, 0.0, 0.0, 1.0]),
+    ("top-right", [0.0, 1.0, 0.0, 1.0]),
+    ("bottom-left", [0.0, 0.0, 1.0, 1.0]),
+    ("bottom-right", [1.0, 1.0, 1.0, 1.0]),
+];
 
 /// PQ signal value for an absolute luminance.
 fn pq_code_for_nits(nits: f32) -> f32 {
@@ -189,24 +262,41 @@ pub fn current() -> Pattern {
     Pattern::ALL[CURRENT.load(Ordering::SeqCst) % Pattern::ALL.len()]
 }
 
+/// How a patch's color values are encoded, deciding whether the renderer
+/// converts them on the way to the framebuffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PatchEncoding {
+    /// Already encoded for the output (PQ codes, CPU-converted references):
+    /// carries the output's own image description, so the pipeline writes the
+    /// values verbatim.
+    Output,
+    /// sRGB values the pipeline is expected to convert into the output space.
+    Srgb,
+}
+
 /// Holds the solid-colour buffers so they keep a stable identity across frames.
 ///
 /// The damage tracker keys off the buffer, so rebuilding every frame would mark
 /// the whole screen damaged forever.
 #[derive(Debug, Default)]
 pub struct HdrPattern {
-    buffers: Vec<(SolidColorBuffer, Point<i32, Logical>)>,
-    built_for: Option<(Size<i32, Logical>, Pattern)>,
+    buffers: Vec<(SolidColorBuffer, Point<i32, Logical>, PatchEncoding)>,
+    built_for: Option<(Size<i32, Logical>, Pattern, ImageDescription)>,
 }
 
 impl HdrPattern {
     fn push(&mut self, x: i32, y: i32, w: i32, h: i32, code: Color32F) {
+        self.push_encoded(x, y, w, h, code, PatchEncoding::Output);
+    }
+
+    fn push_encoded(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color32F, encoding: PatchEncoding) {
         if w <= 0 || h <= 0 {
             return;
         }
         self.buffers.push((
-            SolidColorBuffer::new(Size::<i32, Logical>::from((w, h)), code),
+            SolidColorBuffer::new(Size::<i32, Logical>::from((w, h)), color),
             Point::from((x, y)),
+            encoding,
         ));
     }
 
@@ -220,9 +310,9 @@ impl HdrPattern {
         }
     }
 
-    fn rebuild(&mut self, size: Size<i32, Logical>, pattern: Pattern) {
+    fn rebuild(&mut self, size: Size<i32, Logical>, pattern: Pattern, output_description: ImageDescription) {
         self.buffers.clear();
-        self.built_for = Some((size, pattern));
+        self.built_for = Some((size, pattern, output_description));
 
         let w = size.w.max(1);
         let h = size.h.max(1);
@@ -235,7 +325,7 @@ impl HdrPattern {
                 // Full-height ramp, plus a 100 cd/m² reference strip along the
                 // bottom to judge the rest against.
                 let ramp_h = h - h / 8;
-                self.ramp(0, w, ramp_h, ramp_steps(w), |t| grey(t));
+                self.ramp(0, w, ramp_h, ramp_steps(w), grey);
                 let code = pq_code_for_nits(100.0);
                 self.push(0, ramp_h, w, h - ramp_h, grey(code));
             }
@@ -270,25 +360,74 @@ impl HdrPattern {
                 self.push(0, 0, half, h, grey(pq_code_for_nits(203.0)));
                 self.push(half, 0, w - half, h, grey(pq_code_for_nits(1000.0)));
             }
+
+            Pattern::ConversionCheck => {
+                // One column per probe color: the top half rides the pipeline
+                // (sRGB in, converted by the renderer), the bottom half is the
+                // CPU-computed expected result written verbatim. A correct
+                // pipeline shows solid columns without a horizontal seam.
+                let n = CHECK_COLORS.len() as i32;
+                let patch_w = (w / n).max(1);
+                let half = h / 2;
+                for (i, (_, srgb)) in CHECK_COLORS.iter().enumerate() {
+                    let x = i as i32 * patch_w;
+                    let color = Color32F::from(*srgb);
+                    let expected =
+                        color.convert_color_space(ImageDescription::SRGB, output_description);
+                    self.push_encoded(x, 0, patch_w, half, color, PatchEncoding::Srgb);
+                    self.push_encoded(x, half, patch_w, h - half, expected, PatchEncoding::Output);
+                }
+            }
+
+            Pattern::Orientation => {
+                // Corner markers sized 1/8th of the output, converted from
+                // sRGB like any regular client content.
+                let mw = (w / 8).max(1);
+                let mh = (h / 8).max(1);
+                for (corner, srgb) in ORIENTATION_CORNERS {
+                    let (x, y) = match *corner {
+                        "top-left" => (0, 0),
+                        "top-right" => (w - mw, 0),
+                        "bottom-left" => (0, h - mh),
+                        _ => (w - mw, h - mh),
+                    };
+                    self.push_encoded(x, y, mw, mh, Color32F::from(*srgb), PatchEncoding::Srgb);
+                }
+            }
         }
     }
 
     /// Render elements for this output, in front-to-back order.
-    pub fn elements(&mut self, size: Size<i32, Logical>, scale: f64) -> Vec<SolidColorRenderElement> {
+    ///
+    /// `output_description` is the image description the output is currently
+    /// driven with; raw patches (PQ codes, CPU references) carry it so the
+    /// renderer writes them unconverted, while sRGB patches are converted like
+    /// any client content.
+    pub fn elements(
+        &mut self,
+        size: Size<i32, Logical>,
+        scale: f64,
+        output_description: ImageDescription,
+    ) -> Vec<SolidColorRenderElement> {
         let pattern = current();
-        if self.built_for != Some((size, pattern)) {
-            self.rebuild(size, pattern);
+        if self.built_for != Some((size, pattern, output_description)) {
+            self.rebuild(size, pattern, output_description);
         }
 
         self.buffers
             .iter()
-            .map(|(buffer, loc)| {
-                SolidColorRenderElement::from_buffer(
+            .map(|(buffer, loc, encoding)| {
+                let description = match encoding {
+                    PatchEncoding::Output => output_description,
+                    PatchEncoding::Srgb => ImageDescription::SRGB,
+                };
+                SolidColorRenderElement::from_buffer_with_description(
                     buffer,
                     loc.to_physical_precise_round(scale),
                     scale,
                     1.0,
                     Kind::Unspecified,
+                    description,
                 )
             })
             .collect()
@@ -331,5 +470,63 @@ mod tests {
         for p in Pattern::ALL {
             assert!(seen.contains(p), "{p:?} never appeared while cycling");
         }
+    }
+}
+
+#[cfg(test)]
+mod conversion_tests {
+    use super::*;
+
+    #[test]
+    fn pattern_keys_round_trip() {
+        for pattern in Pattern::ALL {
+            assert_eq!(Pattern::from_key(pattern.key()), Some(*pattern));
+        }
+        assert_eq!(Pattern::from_key("bogus"), None);
+    }
+
+    #[test]
+    fn conversion_check_pairs_are_consistent() {
+        // Every column of the conversion-check pattern pairs an sRGB patch
+        // with the CPU-converted value the pipeline is expected to produce.
+        let hdr10 = ImageDescription::HDR10;
+        let mut pattern = HdrPattern::default();
+        pattern.rebuild((800, 600).into(), Pattern::ConversionCheck, hdr10);
+
+        let srgb: Vec<_> = pattern
+            .buffers
+            .iter()
+            .filter(|(_, _, e)| *e == PatchEncoding::Srgb)
+            .collect();
+        let raw: Vec<_> = pattern
+            .buffers
+            .iter()
+            .filter(|(_, _, e)| *e == PatchEncoding::Output)
+            .collect();
+        assert_eq!(srgb.len(), CHECK_COLORS.len());
+        assert_eq!(raw.len(), CHECK_COLORS.len());
+
+        for ((converted, _, _), (reference, _, _)) in srgb.iter().zip(raw.iter()) {
+            let expected = converted
+                .color()
+                .convert_color_space(ImageDescription::SRGB, hdr10);
+            let got = reference.color();
+            for (a, b) in expected.components().iter().zip(got.components().iter()) {
+                assert!((a - b).abs() < 1e-6, "expected {expected:?}, got {got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn orientation_pattern_covers_all_corners() {
+        let mut pattern = HdrPattern::default();
+        pattern.rebuild((800, 600).into(), Pattern::Orientation, ImageDescription::SRGB);
+        assert_eq!(pattern.buffers.len(), ORIENTATION_CORNERS.len());
+
+        let locations: Vec<_> = pattern.buffers.iter().map(|(_, loc, _)| *loc).collect();
+        assert!(locations.contains(&Point::from((0, 0))));
+        assert!(locations.iter().any(|l| l.x > 0 && l.y == 0));
+        assert!(locations.iter().any(|l| l.x == 0 && l.y > 0));
+        assert!(locations.iter().any(|l| l.x > 0 && l.y > 0));
     }
 }

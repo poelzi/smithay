@@ -78,6 +78,62 @@ read it afterwards. Useful flags:
 ```
 
 A watchdog always kills anvil after `--max-runtime` seconds (default 300).
+
+## The full hardware suite: color mapping, transitions, transforms
+
+The smoke test above checks *state*; the full suite checks *pixels*. Also from
+a **bare TTY**:
+
+```sh
+nix develop -c ./anvil/scripts/hdr-suite.sh
+```
+
+It launches anvil with a control FIFO (`ANVIL_HDR_CI_FIFO`, handled by
+`anvil/src/hdr_ci.rs`) and drives a scripted sequence:
+
+1. **Startup KMS state** — Colorspace / HDR metadata as in the smoke test.
+2. **Color mapping** — anvil renders a battery of test elements offscreen
+   *through the real GPU pipeline* (same renderer, driver, and shader
+   variants that feed scanout) at the output's mode, transform, and image
+   description, reads the framebuffer back, and compares every patch against
+   the CPU color-math reference (`Color32F::convert_color_space`). Probes
+   cover sRGB solids converted by the pipeline, pre-converted raw patches
+   (identity path), the same colors through the texture/shader path, and the
+   damage-tracker clear color.
+3. **SDR → HDR → SDR transitions** — several full round trips (`--cycles N`),
+   with the KMS connector state *and* the pixel battery re-verified in each
+   state, so leaked connector properties or stale shader state show up
+   immediately.
+4. **Monitor profiles** — the output description is changed at runtime:
+   `hdr10` (reference), `hdr10-1000` (1000 cd/m² mastering peak — different
+   HDR metadata), `hdr-p3` (Display-P3 + PQ — a different conversion matrix
+   and connector Colorspace), and back through `srgb`. Rejected profiles must
+   fall back to SDR cleanly; the pixel battery always verifies against the
+   description actually applied.
+5. **Output transforms** — all eight transforms (`90`, `180`, `270`, and the
+   flipped variants) are applied at runtime; orientation corner markers must
+   land on the framebuffer corners the transform maps them to, and the color
+   battery must still pass. Skip with `--no-transforms`.
+6. **Output scaling** — integer and fractional scales (`2`, `1.5`, `1.25`)
+   plus a combined rotation + fractional-scale case; the battery is laid out
+   in logical coordinates through the production scaling helpers, so
+   scale-dependent geometry bugs land here.
+7. **Patterns** — every on-screen pattern is displayed as a crash check,
+   including `conversion-check` (GPU-converted vs CPU-expected patch pairs —
+   any visible horizontal seam is a pipeline bug) and `orientation`.
+8. **Clean shutdown** through the control channel.
+
+Every `HDRCI check=…` log line becomes a PASS/FAIL entry in the report
+(`/tmp/anvil-hdr-suite-report-*.txt`), so a regression names the exact probe
+color, output, transform, and scale. The FIFO commands (`hdr on/off`,
+`profile <name>`, `pattern <key>`, `transform <name>`, `scale <factor>`,
+`verify`, `quit`) can also be driven by hand for interactive debugging:
+
+```sh
+ANVIL_HDR=1 ANVIL_HDR_CI_FIFO=/tmp/anvil-ctl ./target/release/anvil --tty-udev &
+echo 'transform 90' > /tmp/anvil-ctl   # anvil creates the FIFO if missing
+echo 'verify'       > /tmp/anvil-ctl
+```
 Once anvil owns the VT your keystrokes go to it, not to the shell, so Ctrl-C
 cannot reach the script — the watchdog is what guarantees you get the console
 back. To quit anvil yourself: **Ctrl+Alt+Backspace** or **Super+Q**.
