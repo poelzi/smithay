@@ -344,6 +344,19 @@ pub trait Frame {
         color: Color32F,
     ) -> Result<(), Self::Error>;
 
+    /// Draw a solid color described in `source_description`, converting it to
+    /// this frame's output description first.
+    fn draw_solid_color(
+        &mut self,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        color: Color32F,
+        source_description: color::ImageDescription,
+    ) -> Result<(), Self::Error> {
+        let color = color.convert_color_space(source_description, self.output_image_description());
+        self.draw_solid(dst, damage, color)
+    }
+
     /// Render a texture to the current target as a flat 2d-plane at a given
     /// position and applying the given transformation with the given alpha value.
     /// (Meaning `src_transform` should match the orientation of surface being rendered).

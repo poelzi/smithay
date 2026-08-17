@@ -603,7 +603,9 @@ where
                     self.alpha,
                 )
             }
-            WaylandSurfaceTexture::SolidColor(color) => frame.draw_solid(dst, damage, color * self.alpha),
+            WaylandSurfaceTexture::SolidColor(color) => {
+                frame.draw_solid_color(dst, damage, color * self.alpha, self.image_description)
+            }
         }
     }
 }
