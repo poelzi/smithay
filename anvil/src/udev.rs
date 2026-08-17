@@ -652,11 +652,8 @@ struct SurfaceData {
     last_presentation_time: Option<Time<Monotonic>>,
     vblank_throttle_timer: Option<RegistrationToken>,
     hdr_pattern: Option<crate::hdr_pattern::HdrPattern>,
-    /// Colour space currently committed on this output's connector, so the
-    /// Super+H toggle only re-commits when it actually changes.
-    hdr_applied: bool,
-    /// Last runtime state requested for this output. Kept separate from the
-    /// applied state so a rejected transition is not retried every frame.
+    /// Last runtime state requested for this output. Compared against the
+    /// Super+H toggle so a rejected transition is not retried every frame.
     hdr_requested: bool,
 }
 
@@ -1169,7 +1166,6 @@ impl AnvilState<UdevData> {
                     crate::hdr_pattern::init();
                     Some(Default::default())
                 },
-                hdr_applied,
                 hdr_requested: hdr_description.is_some(),
             };
 
@@ -1534,6 +1530,61 @@ impl AnvilState<UdevData> {
             return;
         };
 
+        // Apply the Super+H toggle. Cheap to check every frame, and only
+        // touches KMS when the state actually differs. Runs here rather than
+        // in the render helper so the color-management protocol state can be
+        // kept in sync — otherwise clients keep the stale output description.
+        if let Some(want_hdr) = crate::hdr_pattern::hdr_enabled()
+            && want_hdr != surface.hdr_requested
+        {
+            let desc = want_hdr.then_some(smithay::utils::color::ImageDescription::HDR10);
+            let result = surface
+                .drm_output
+                .with_compositor(|compositor| compositor.set_output_image_description(desc));
+            let hdr_active = match result {
+                Ok(applied) if !want_hdr || (applied.colorspace.is_some() && applied.hdr_metadata) => {
+                    info!(
+                        hdr = want_hdr,
+                        colorspace = ?applied.colorspace,
+                        hdr_metadata = applied.hdr_metadata,
+                        "output colour space switched"
+                    );
+                    Some(want_hdr)
+                }
+                Ok(applied) => {
+                    warn!(
+                        colorspace = ?applied.colorspace,
+                        hdr_metadata = applied.hdr_metadata,
+                        "connector did not apply the required HDR properties; staying SDR"
+                    );
+                    if let Err(err) = surface
+                        .drm_output
+                        .with_compositor(|compositor| compositor.set_output_image_description(None))
+                    {
+                        warn!("failed to restore SDR connector state: {}", err);
+                    }
+                    Some(false)
+                }
+                Err(err) => {
+                    warn!("failed to switch output colour space: {}", err);
+                    None
+                }
+            };
+            if let Some(hdr_active) = hdr_active {
+                let render_description = if hdr_active {
+                    smithay::utils::color::ImageDescription::HDR10
+                } else {
+                    smithay::utils::color::ImageDescription::SRGB
+                };
+                let description = self
+                    .color_management_state
+                    .image_description_from_render_description(render_description);
+                self.color_management_state
+                    .set_output_image_description(&output, description);
+            }
+            surface.hdr_requested = want_hdr;
+        }
+
         let start = Instant::now();
 
         // TODO get scale from the rendersurface when supporting HiDPI
@@ -1673,46 +1724,6 @@ fn render_surface<'a>(
     let output_geometry = space.output_geometry(output).unwrap();
     let scale = Scale::from(output.current_scale().fractional_scale());
 
-    // Apply the Super+H toggle. Cheap to check every frame, and only touches
-    // KMS when the state actually differs.
-    if let Some(want_hdr) = crate::hdr_pattern::hdr_enabled()
-        && want_hdr != surface.hdr_requested
-    {
-        let desc = want_hdr.then_some(smithay::utils::color::ImageDescription::HDR10);
-        let result = surface
-            .drm_output
-            .with_compositor(|compositor| compositor.set_output_image_description(desc));
-        match result {
-            Ok(applied) if !want_hdr || (applied.colorspace.is_some() && applied.hdr_metadata) => {
-                info!(
-                    hdr = want_hdr,
-                    colorspace = ?applied.colorspace,
-                    hdr_metadata = applied.hdr_metadata,
-                    "output colour space switched"
-                );
-                surface.hdr_applied = want_hdr;
-            }
-            Ok(applied) => {
-                warn!(
-                    colorspace = ?applied.colorspace,
-                    hdr_metadata = applied.hdr_metadata,
-                    "connector did not apply the required HDR properties; staying SDR"
-                );
-                if let Err(err) = surface
-                    .drm_output
-                    .with_compositor(|compositor| compositor.set_output_image_description(None))
-                {
-                    warn!("failed to restore SDR connector state: {}", err);
-                }
-                surface.hdr_applied = false;
-            }
-            Err(err) => {
-                warn!("failed to switch output colour space: {}", err);
-            }
-        }
-        surface.hdr_requested = want_hdr;
-    }
-
     let mut custom_elements: Vec<CustomRenderElements<_>> = Vec::new();
 
     if output_geometry.to_f64().contains(pointer_location) {
@@ -1791,11 +1802,21 @@ fn render_surface<'a>(
     // Behind everything else: the elements list is front-to-back, so appending
     // puts the test pattern underneath any windows rather than hiding them.
     if let Some(pattern) = surface.hdr_pattern.as_mut() {
+        // The pattern is built in logical coordinates; divide the pixel mode
+        // size by the output scale (and account for the transform), otherwise
+        // the elements render `scale`× too large on scaled outputs.
+        let scale = output.current_scale().fractional_scale();
         let size = output
             .current_mode()
-            .map(|m| m.size.to_logical(1))
+            .map(|m| {
+                output
+                    .current_transform()
+                    .transform_size(m.size)
+                    .to_f64()
+                    .to_logical(scale)
+                    .to_i32_round()
+            })
             .unwrap_or_default();
-        let scale = output.current_scale().fractional_scale();
         elements.extend(pattern.elements(size, scale).into_iter().map(|e| {
             OutputRenderElements::Custom(CustomRenderElements::HdrPattern(e))
         }));
