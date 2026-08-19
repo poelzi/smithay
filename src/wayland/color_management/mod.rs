@@ -21,13 +21,14 @@
 //!   minimum-viable scope for fullscreen HDR clients.
 //! - `wp_color_management_surface_feedback_v1::preferred_changed` events are
 //!   emitted when a compositor calls
-//!   [`ColorManagementState::set_preferred_image_description`].
+//!   [`ColorManagementState::set_preferred_image_description`] with a
+//!   description other than the one already advertised.
 //! - `wp_color_management_output_v1::image_description_changed` events are
 //!   emitted when a compositor calls
 //!   [`ColorManagementState::set_output_image_description`] with a description
-//!   other than the one already advertised. It is not sent when the client
-//!   first creates the object - the spec has it call `get_image_description`
-//!   at that point instead.
+//!   other than the one already advertised. Neither event is sent when the
+//!   client first creates the object - the spec has it call
+//!   `get_image_description` / `get_preferred` at that point instead.
 //!
 //! Not yet implemented in this phase (returns `unsupported_feature`):
 //!
@@ -1208,14 +1209,21 @@ impl ColorManagementState {
 
     /// Set the preferred image description advertised for `surface`.
     ///
-    /// Emits `preferred_changed` to every live
-    /// `wp_color_management_surface_feedback_v1` attached to this surface.
+    /// If it differs from the one already advertised, emits `preferred_changed`
+    /// to every live `wp_color_management_surface_feedback_v1` attached to this
+    /// surface; re-setting the same description is a no-op, since the event
+    /// notifies clients of a *change*.
     pub fn set_preferred_image_description(&self, surface: &WlSurface, description: ImageDescription) {
         let (id, instances) = compositor::with_states(surface, |states| {
             let data = states
                 .data_map
                 .get_or_insert_threadsafe(ColorManagementSurfaceData::default);
             let mut inner = data.inner.lock().unwrap();
+            // Descriptions are interned by contents, so this compares what the
+            // client would observe, not just handle identity.
+            if inner.preferred.as_ref() == Some(&description) {
+                return (description.id(), Vec::new());
+            }
             inner.preferred = Some(description.clone());
             let live: Vec<_> = inner
                 .feedback_instances

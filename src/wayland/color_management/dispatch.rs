@@ -130,9 +130,11 @@ where
                 // Feedback objects do not take the "one per surface" slot - a
                 // client can create as many as it likes.
                 let instance = data_init.init(id, ColorManagementSurfaceFeedbackUserData::new(&surface));
-                if let Some(description) = state.preferred_image_description(&surface) {
-                    send_preferred_changed(&instance, description.id());
-                }
+                // As with `get_output` above, no `preferred_changed` on creation: the spec
+                // sends the client to `get_preferred` "when creating a
+                // wp_color_management_surface_feedback_v1 object", and an unsolicited event
+                // here is the same infinite-loop trap for a client that responds to it by
+                // re-creating the object.
                 compositor::with_states(&surface, |states| {
                     let data = states
                         .data_map
