@@ -24,7 +24,10 @@
 //!   [`ColorManagementState::set_preferred_image_description`].
 //! - `wp_color_management_output_v1::image_description_changed` events are
 //!   emitted when a compositor calls
-//!   [`ColorManagementState::set_output_image_description`].
+//!   [`ColorManagementState::set_output_image_description`] with a description
+//!   other than the one already advertised. It is not sent when the client
+//!   first creates the object - the spec has it call `get_image_description`
+//!   at that point instead.
 //!
 //! Not yet implemented in this phase (returns `unsupported_feature`):
 //!
@@ -1149,9 +1152,12 @@ impl ColorManagementState {
 
     /// Set the image description advertised for `output`.
     ///
-    /// Sends `image_description_changed` to every live
-    /// `wp_color_management_output_v1` bound to this output. Stores the
-    /// description in the output's user-data for later retrieval.
+    /// Stores the description in the output's user-data for later retrieval. If
+    /// it differs from the one already advertised, sends
+    /// `image_description_changed` to every live
+    /// `wp_color_management_output_v1` bound to this output; re-setting the
+    /// same description is a no-op, since the event notifies clients of a
+    /// *change*.
     pub fn set_output_image_description(&self, output: &Output, description: ImageDescription) {
         if let Some(render_description) = description.to_render_description() {
             output.set_preferred_image_description(Some(render_description));
@@ -1161,19 +1167,23 @@ impl ColorManagementState {
             .get_or_insert_threadsafe(ColorManagementOutputData::default);
         let instances: Vec<_> = {
             let mut inner = data.inner.lock().unwrap();
+            // Descriptions are interned by contents, so this compares what the
+            // client would observe, not just handle identity.
+            if inner.description.as_ref() == Some(&description) {
+                return;
+            }
             inner.description = Some(description);
-            inner.instances.iter().cloned().collect()
+            inner.instances.iter().filter(|r| r.is_alive()).cloned().collect()
         };
-        let mut changed = false;
-        for instance in instances.iter().filter(|r| r.is_alive()) {
+        if instances.is_empty() {
+            return;
+        }
+        for instance in &instances {
             instance.image_description_changed();
-            changed = true;
         }
         // Spec: `image_description_changed` is "followed by one wl_output.done
         // event common to output events across all extensions".
-        if changed {
-            output.send_done();
-        }
+        output.send_done();
     }
 
     /// Returns the image description currently advertised for `output`, if

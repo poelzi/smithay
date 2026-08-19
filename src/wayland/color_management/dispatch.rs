@@ -95,9 +95,12 @@ where
                     .user_data()
                     .get_or_insert_threadsafe(ColorManagementOutputData::default);
                 let instance = data_init.init(id, ColorManagementOutputUserData::new(&output));
-                if state.output_image_description(&output).is_some() {
-                    instance.image_description_changed();
-                }
+                // No `image_description_changed` here: nothing has changed yet, and the
+                // spec points the client at `get_image_description` "when creating a
+                // wp_color_management_output_v1 object". Announcing it anyway turns any
+                // client that re-creates the object in response to the event into an
+                // infinite loop - Firefox 153 does exactly that and burns through the
+                // wayland object id map until `wl_proxy_marshal_flags` returns NULL.
                 color_output.inner.lock().unwrap().instances.push(instance);
             }
             wp_color_manager_v1::Request::GetSurface { id, surface } => {
