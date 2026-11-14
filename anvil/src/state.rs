@@ -75,7 +75,10 @@ use smithay::{
             KeyboardShortcutsInhibitHandler, KeyboardShortcutsInhibitState, KeyboardShortcutsInhibitor,
         },
         output::{OutputHandler, OutputManagerState},
-        pointer_constraints::{PointerConstraintsHandler, PointerConstraintsState, with_pointer_constraint},
+        pointer_constraints::{
+            ConstraintRemove, PointerConstraint, PointerConstraintsHandler, PointerConstraintsState,
+            with_pointer_constraint,
+        },
         pointer_gestures::PointerGesturesState,
         presentation::PresentationState,
         relative_pointer::RelativePointerManagerState,
@@ -100,7 +103,7 @@ use smithay::{
         single_pixel_buffer::SinglePixelBufferState,
         socket::ListeningSocketSource,
         tablet_manager::TabletManagerState,
-        text_input::TextInputManagerState,
+        text_input::{TextInputActivation, TextInputManagerState},
         viewporter::ViewporterState,
         virtual_keyboard::VirtualKeyboardManagerState,
         xdg_activation::{
@@ -268,10 +271,10 @@ impl<BackendData: Backend> SelectionHandler for AnvilState<BackendData> {
 
     #[cfg(feature = "xwayland")]
     fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
-        if let Some(xwm) = self.xwm.as_mut() {
-            if let Err(err) = xwm.new_selection(ty, source.map(|source| source.mime_types())) {
-                warn!(?err, ?ty, "Failed to set Xwayland selection");
-            }
+        if let Some(xwm) = self.xwm.as_mut()
+            && let Err(err) = xwm.new_selection(ty, source.map(|source| source.mime_types()))
+        {
+            warn!(?err, ?ty, "Failed to set Xwayland selection");
         }
     }
 
@@ -284,10 +287,10 @@ impl<BackendData: Backend> SelectionHandler for AnvilState<BackendData> {
         _seat: Seat<Self>,
         _user_data: &(),
     ) {
-        if let Some(xwm) = self.xwm.as_mut() {
-            if let Err(err) = xwm.send_selection(ty, mime_type, fd) {
-                warn!(?err, "Failed to send primary (X11 -> Wayland)");
-            }
+        if let Some(xwm) = self.xwm.as_mut()
+            && let Err(err) = xwm.send_selection(ty, mime_type, fd)
+        {
+            warn!(?err, "Failed to send primary (X11 -> Wayland)");
         }
     }
 }
@@ -393,22 +396,44 @@ impl<BackendData: Backend> PointerConstraintsHandler for AnvilState<BackendData>
         }
     }
 
-    fn remove_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
-        if with_pointer_constraint(surface, pointer, |constraint| constraint.is_none()) {
-            if let Some((hint_surface, hint_location)) = &self.cursor_position_hint {
-                let origin = self
-                    .space
-                    .elements()
-                    .find_map(|window| {
-                        (window.wl_surface().as_deref() == Some(hint_surface)).then(|| window.geometry())
-                    })
-                    .unwrap_or_default()
-                    .loc
-                    .to_f64();
+    fn remove_constraint(
+        &mut self,
+        _surface: &WlSurface,
+        pointer: &PointerHandle<Self>,
+        constraint_remove: ConstraintRemove,
+    ) {
+        // Clear cursor_position_hint to prevent a oneshot PointerLocked constraint
+        // from causing this function to be called again during PointerLeave and
+        // unexpectedly changing the cursor position.
+        let Some((hint_surface, hint_location)) = self.cursor_position_hint.take() else {
+            return;
+        };
 
-                pointer.set_location(origin + *hint_location);
-            }
-            self.cursor_position_hint = None;
+        match constraint_remove {
+            ConstraintRemove::Destroyed(pointer_constraint) => match pointer_constraint {
+                PointerConstraint::Confined(_confined_pointer) => {}
+                PointerConstraint::Locked(locked_pointer) => {
+                    let origin = self
+                        .space
+                        .elements()
+                        .find_map(|window| {
+                            (window.wl_surface().as_deref() == Some(&hint_surface)).then(|| window.geometry())
+                        })
+                        .unwrap_or_default()
+                        .loc
+                        .to_f64();
+
+                    let surface_location = origin + hint_location;
+                    if let Some(region) = locked_pointer.region()
+                        && region.contains(hint_location.to_i32_floor())
+                    {
+                        pointer.set_location(surface_location);
+                    } else {
+                        pointer.set_location(surface_location);
+                    }
+                }
+            },
+            ConstraintRemove::PointerLeave(_region) => {}
         }
     }
 
@@ -425,6 +450,8 @@ impl<BackendData: Backend> PointerConstraintsHandler for AnvilState<BackendData>
         }
     }
 }
+
+impl<BackendData: Backend> TextInputActivation for AnvilState<BackendData> {}
 
 impl<BackendData: Backend> XdgActivationHandler for AnvilState<BackendData> {
     fn activation_state(&mut self) -> &mut XdgActivationState {
@@ -494,6 +521,16 @@ impl<BackendData: Backend> XdgDecorationHandler for AnvilState<BackendData> {
 
         if toplevel.is_initial_configure_sent() {
             toplevel.send_pending_configure();
+        }
+    }
+    fn decoration_destroyed(&mut self, toplevel: ToplevelSurface) {
+        if let Some(window) = self
+            .space
+            .elements()
+            .find(|window| window.wl_surface().as_deref() == Some(toplevel.wl_surface()))
+        {
+            // The client forcefully goes back to CSD
+            window.set_ssd(false);
         }
     }
 }
